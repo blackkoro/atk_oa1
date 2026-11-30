@@ -76,6 +76,11 @@ enum Commands {
         #[command(subcommand)]
         action: FirmwareCommands,
     },
+    /// 校准（CC/AC 校准、恢复出厂校准）
+    Calibration {
+        #[command(subcommand)]
+        action: CalibrationCommands,
+    },
 }
 
 #[derive(Subcommand)]
@@ -126,6 +131,40 @@ enum FirmwareCommands {
     StartApp(DevArgs),
 }
 
+#[derive(Subcommand)]
+enum CalibrationCommands {
+    /// CC 线校准（App 0x05）
+    Cc {
+        #[command(flatten)]
+        dev: DevArgs,
+        /// VBUS 校准值（0~1200）
+        #[arg(long)]
+        vbus: u16,
+        /// GBUS 校准值（0~1200）
+        #[arg(long)]
+        gbus: u16,
+        /// 工厂校准模式（默认用户校准）
+        #[arg(long)]
+        factory: bool,
+    },
+    /// AC 线校准（App 0x06）
+    Ac {
+        #[command(flatten)]
+        dev: DevArgs,
+        /// VBUS 校准值（0~1200）
+        #[arg(long)]
+        vbus: u16,
+        /// GBUS 校准值（0~1200）
+        #[arg(long)]
+        gbus: u16,
+        /// 工厂校准模式（默认用户校准）
+        #[arg(long)]
+        factory: bool,
+    },
+    /// 恢复出厂校准（App 0x07）
+    Reset(DevArgs),
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -143,6 +182,15 @@ fn main() -> Result<()> {
             FirmwareCommands::EnterBoot(dev) => cmd_fw_enter_boot(&dev),
             FirmwareCommands::SendFw { dev, file, block } => cmd_fw_send_fw(&dev, &file, block),
             FirmwareCommands::StartApp(dev) => cmd_fw_start_app(&dev),
+        },
+        Commands::Calibration { action } => match action {
+            CalibrationCommands::Cc { dev, vbus, gbus, factory } => {
+                cmd_calibration(&dev, app::CALIB_CC, vbus, gbus, factory)
+            }
+            CalibrationCommands::Ac { dev, vbus, gbus, factory } => {
+                cmd_calibration(&dev, app::CALIB_AC, vbus, gbus, factory)
+            }
+            CalibrationCommands::Reset(dev) => cmd_calibration_reset(&dev),
         },
     }
 }
@@ -400,4 +448,68 @@ fn cmd_fw_start_app(dev: &DevArgs) -> Result<()> {
         println!("设备已重新枚举");
     }
     Ok(())
+}
+
+// ==================== 校准 ====================
+
+fn cmd_calibration(dev: &DevArgs, cmd: u8, vbus: u16, gbus: u16, factory: bool) -> Result<()> {
+    if vbus > 1200 || gbus > 1200 {
+        return Err(anyhow!("校准值需在 0~1200 之间（vbus={} gbus={}）", vbus, gbus));
+    }
+    let mode: u8 = if factory { 1 } else { 0 };
+    let api = HidApi::new()?;
+    let mut t = HidTransport::open(&api, dev.vid, dev.pid)?;
+    // 前置：必须在 APP 模式（原程序 GetAppDevInfo 判定 mode==0）
+    let info = firmware::read_app_devinfo(&mut t)?;
+    if info.mode != 0 {
+        return Err(anyhow!(
+            "设备不在 APP 模式（mode={}），无法校准；请先回到 APP",
+            info.mode
+        ));
+    }
+    let mut data = Vec::with_capacity(5);
+    data.push(mode);
+    data.extend_from_slice(&vbus.to_le_bytes());
+    data.extend_from_slice(&gbus.to_le_bytes());
+    let frame = protocol::build_app_frame(cmd, &data);
+    t.send(&frame)?;
+    let resp = recv_matching(&mut t, cmd, Duration::from_millis(2000))?;
+    match protocol::parse_app_response(&resp) {
+        Some((c, d)) if c == cmd => {
+            let ch = if cmd == app::CALIB_CC { "CC" } else { "AC" };
+            println!(
+                "{} 校准已发送：mode={}({}) vbus={} gbus={}；响应 data={}",
+                ch,
+                mode,
+                if factory { "工厂" } else { "用户" },
+                vbus,
+                gbus,
+                hex::encode(d)
+            );
+            Ok(())
+        }
+        _ => Err(anyhow!("校准响应异常：{}", hex::encode(&resp))),
+    }
+}
+
+fn cmd_calibration_reset(dev: &DevArgs) -> Result<()> {
+    let api = HidApi::new()?;
+    let mut t = HidTransport::open(&api, dev.vid, dev.pid)?;
+    let info = firmware::read_app_devinfo(&mut t)?;
+    if info.mode != 0 {
+        return Err(anyhow!(
+            "设备不在 APP 模式（mode={}），无法重置；请先回到 APP",
+            info.mode
+        ));
+    }
+    let frame = protocol::build_app_frame(app::RESTORE_FACTORY, &[0x01]);
+    t.send(&frame)?;
+    let resp = recv_matching(&mut t, app::RESTORE_FACTORY, Duration::from_millis(2000))?;
+    match protocol::parse_app_response(&resp) {
+        Some((c, d)) if c == app::RESTORE_FACTORY => {
+            println!("已恢复出厂校准；响应 data={}", hex::encode(d));
+            Ok(())
+        }
+        _ => Err(anyhow!("重置响应异常：{}", hex::encode(&resp))),
+    }
 }
