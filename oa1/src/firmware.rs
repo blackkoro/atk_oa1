@@ -89,25 +89,28 @@ pub fn send_block<T: Transport>(t: &mut T, block: &Block, block_index: usize) ->
             eprintln!("    进度 {}/{} 包", i, total);
         }
         let seq = i as u8;
-        let mut attempt = 0u32;
+        let mut retry = 0u32;
         loop {
-            match boot_cmd(t, boot::SET_SEND_DATA, seq, chunk) {
-                Ok(0) => break,
-                Ok(s) => {
-                    attempt += 1;
-                    if attempt > MAX_RETRY {
-                        return Err(anyhow!(
-                            "块{} 分包{} 发送失败 status={:#04X}（已重试{}次）",
-                            block_index, i, s, MAX_RETRY
-                        ));
-                    }
-                }
-                Err(e) => {
-                    attempt += 1;
-                    if attempt > MAX_RETRY {
-                        return Err(anyhow!("块{} 分包{} 发送异常：{}", block_index, i, e));
-                    }
-                }
+            // 复刻原程序 SetSendData 返回映射：0=成功 / 4=设备拒绝(data[0]!=0) / 4096=超时或发送失败
+            let code: u32 = match boot_cmd(t, boot::SET_SEND_DATA, seq, chunk) {
+                Ok(0) => 0,
+                Ok(_) => 4,
+                Err(_) => 4096,
+            };
+            if code == 0 {
+                break;
+            }
+            // 对齐 SendFwData 的 CMP #3 分支（SetSendData 实际不返回 3，防御性保留：直接中止不重试）
+            if code == 3 {
+                return Err(anyhow!("块{} 分包{} 发送失败(3)，中止", block_index, i));
+            }
+            // 其它非 0（4/4096）重试，累计超过 3 次中止（对齐 SendFwData: ++v20 > 3）
+            retry += 1;
+            if retry > MAX_RETRY {
+                return Err(anyhow!(
+                    "块{} 分包{} 重试超过{}次，中止（code={:#X}）",
+                    block_index, i, MAX_RETRY, code
+                ));
             }
         }
     }
