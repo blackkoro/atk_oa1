@@ -111,6 +111,9 @@ checksum = (0 - (帧头 + 命令 + 长度 + 所有数据字节)) & 0xFF
 > 提取自 `GetOrSetParameter` 类（`0x1006fcad0` ~ `0x1006fd0b0`）
 > 校准命令 `0x05`/`0x06` 由 `SendCalibrationCommand`（`0x1006fd0b0`）按入参 cmd 区分：**CC=0x05、AC=0x06**（调用点 `0x1007323d0` 反汇编 `MOV W1,#5` / `MOV W1,#6` 确认）。
 > data = mode 字节 + 两个 uint16 小端（`BitConverter.GetBytes`），校准值输入范围 `0x0000~0x04B0`（0~1200）。
+> **mode** = 工厂校准(1) / 用户校准(0)，来自界面 `IsFactoryCalibrationMode`（`set_IsFactoryCalibrationMode` 写 ViewModel+0x1B9；`SendCalibrationAsync_d__148` `0x10072c450` 反汇编 `mode = (ViewModel+0x1B9 != 0)`）。
+> **前置条件**：必须在 APP 模式（`GetAppDevInfo` mode==0），否则中止——见 `SendCalibrationAsync_d__19`（`0x1007323d0`）与 `RestoreFactoryCalibrationAsync_d__20`（`0x1007317d0`）里的 GetAppDevInfo 检查。
+> **0x07 恢复出厂**：App 帧，data=[01]，同样要求 APP 模式；返回 status 0=成功。
 
 ---
 
