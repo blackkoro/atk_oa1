@@ -1,18 +1,16 @@
-mod atk;
-mod download;
-mod firmware;
-mod protocol;
-mod snapshot;
-mod transport;
+use oa1::atk;
+use oa1::download;
+use oa1::firmware;
+use oa1::protocol::{self, app, boot};
+use oa1::snapshot;
+use oa1::transport::{recv_matching, HidTransport, SerialTransport, Transport};
 
 use anyhow::{anyhow, Result};
 use clap::{Args, Parser, Subcommand};
 use hidapi::HidApi;
-use protocol::{app, boot};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
-use transport::{recv_matching, HidTransport, SerialTransport, Transport};
 
 /// OA1 CLI — 协议验证工具
 #[derive(Parser)]
