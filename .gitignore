@@ -8,3 +8,6 @@ target/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# 设计参考截图（不入库）
+oa1/pic/
