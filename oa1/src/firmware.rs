@@ -1,0 +1,279 @@
+//! 设备端固件升级状态机
+//! 流程见《OA1-固件升级逻辑.md》第 4 节
+
+use crate::atk::{AtkFile, Block};
+use crate::protocol::{self, app, boot};
+use crate::snapshot::{AppDevInfo, DevInfo};
+use crate::transport::{recv_matching, HidTransport, Transport};
+use anyhow::{anyhow, Result};
+use hidapi::HidApi;
+use std::time::{Duration, Instant};
+
+/// 单条命令响应超时
+const RESP_TIMEOUT: Duration = Duration::from_millis(1500);
+/// 分包发送最大重试次数
+const MAX_RETRY: u32 = 3;
+
+fn check_status(status: u8, name: &str) -> Result<()> {
+    if status != 0 {
+        return Err(anyhow!("{} 失败，status={:#04X}", name, status));
+    }
+    Ok(())
+}
+
+/// 发送 Boot 命令并等待响应，返回 status（响应 data[0]，0=成功）。
+/// 注意：仅适用于 Set 类命令；GetDevInfo(0x10) 的 data[0] 不是 status。
+fn boot_cmd<T: Transport>(t: &mut T, cmd: u8, seq: u8, data: &[u8]) -> Result<u8> {
+    let frame = protocol::build_boot_frame(cmd, seq, data);
+    t.send(&frame)?;
+    let resp = recv_matching(t, cmd, RESP_TIMEOUT)?;
+    let (_cmd, _seq, rdata) =
+        protocol::parse_boot_response(&resp).ok_or_else(|| anyhow!("Boot 响应解析失败 cmd={:#04X}", cmd))?;
+    rdata
+        .first()
+        .copied()
+        .ok_or_else(|| anyhow!("cmd={:#04X} 响应缺少 status 字节", cmd))
+}
+
+/// 读 App 设备信息（App cmd 0x03）
+/// 循环读取，跳过设备混发的 Boot 帧/其它帧，只取合法 App 帧
+pub fn read_app_devinfo<T: Transport>(t: &mut T) -> Result<AppDevInfo> {
+    let frame = protocol::build_app_frame(app::GET_APP_DEV_INFO, &[0x01]);
+    t.send(&frame)?;
+    let deadline = Instant::now() + RESP_TIMEOUT * 2;
+    while Instant::now() < deadline {
+        if let Ok(resp) = t.recv(Duration::from_millis(100)) {
+            if let Some((cmd, data)) = protocol::parse_app_response(&resp) {
+                if cmd == app::GET_APP_DEV_INFO {
+                    if let Some(info) = AppDevInfo::parse(data) {
+                        return Ok(info);
+                    }
+                }
+            }
+        }
+    }
+    Err(anyhow!("读取 App 设备信息超时或解析失败"))
+}
+
+/// 读 Boot 设备信息（Boot cmd 0x10，21 字节），循环读到合法 Boot 帧为止，带发送重试
+pub fn read_devinfo<T: Transport>(t: &mut T) -> Result<DevInfo> {
+    for _ in 0..3 {
+        let frame = protocol::build_boot_frame(boot::GET_DEV_INFO, 0, &[]);
+        t.send(&frame)?;
+        let deadline = Instant::now() + RESP_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Ok(resp) = t.recv(Duration::from_millis(100)) {
+                if let Some((cmd, _seq, data)) = protocol::parse_boot_response(&resp) {
+                    if cmd == boot::GET_DEV_INFO {
+                        if let Some(info) = DevInfo::parse(data) {
+                            return Ok(info);
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(anyhow!("读取 Boot 设备信息失败"))
+}
+
+/// 发送一个固件块：0x11 头 → 0x12 开始 → 循环 0x13 分包 → 0x14 结束
+pub fn send_block<T: Transport>(t: &mut T, block: &Block, block_index: usize) -> Result<()> {
+    check_status(boot_cmd(t, boot::SET_FW_INFO, 0, &block.header.raw)?, "SetFwInfo(0x11)")?;
+    check_status(boot_cmd(t, boot::SET_START_SEND_FW, 0, &[])?, "SetStartSendFW(0x12)")?;
+
+    let chunks = block.chunks();
+    let total = chunks.len();
+    for (i, chunk) in chunks.iter().enumerate() {
+        if i % 100 == 0 {
+            eprintln!("    进度 {}/{} 包", i, total);
+        }
+        let seq = i as u8;
+        let mut attempt = 0u32;
+        loop {
+            match boot_cmd(t, boot::SET_SEND_DATA, seq, chunk) {
+                Ok(0) => break,
+                Ok(s) => {
+                    attempt += 1;
+                    if attempt > MAX_RETRY {
+                        return Err(anyhow!(
+                            "块{} 分包{} 发送失败 status={:#04X}（已重试{}次）",
+                            block_index, i, s, MAX_RETRY
+                        ));
+                    }
+                }
+                Err(e) => {
+                    attempt += 1;
+                    if attempt > MAX_RETRY {
+                        return Err(anyhow!("块{} 分包{} 发送异常：{}", block_index, i, e));
+                    }
+                }
+            }
+        }
+    }
+
+    check_status(boot_cmd(t, boot::SET_SEND_DATA_END, 0, &[])?, "SetSendDataEnd(0x14)")?;
+    Ok(())
+}
+
+/// 跳转 APP（Boot cmd 0x15，data=[0xA0]）
+pub fn start_app<T: Transport>(t: &mut T) -> Result<()> {
+    check_status(boot_cmd(t, boot::SET_START_APP, 0, &[0xA0])?, "SetStartAPP(0x15)")
+}
+
+/// 等待设备重新枚举（VID/PID 可打开）
+pub fn wait_reenumerate(vid: u16, pid: u16, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(api) = HidApi::new() {
+            if api.open(vid, pid).is_ok() {
+                return Ok(());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(anyhow!("等待设备重枚举超时（{:?}）", timeout))
+}
+
+/// 确保设备在 Boot 模式：若在 APP 则发 cmd 0x04 并等待重连，返回已连接的 transport 与 DevInfo。
+/// 返回的 HidTransport 为 owned，调用方可继续用其发送块。
+fn wait_boot_ready<T: Transport>(t: &mut T, progress: &dyn Fn(&str)) -> Result<()> {
+    for _ in 0..15 {
+        if let Ok(info) = read_app_devinfo(t) {
+            if info.mode == 1 {
+                progress("已确认 BOOT 模式");
+                return Ok(());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(anyhow!("0x03 未确认 BOOT 模式（15 次后超时）"))
+}
+
+/// 确保设备在 Boot 模式（严格复刻 UpdateFW__IntoBootloader）：
+/// - App mode==1 → 已在 boot
+/// - App mode==0 → 发 cmd 0x04 + sleep(100+800ms) + 重连 + WaitForBootUpgradeReady
+/// - App 探测失败 → 回退 GetDevInfo(Boot 0x10)，run_flag >= 0xB0 判定已在 boot
+pub fn ensure_boot(
+    vid: u16,
+    pid: u16,
+    progress: &dyn Fn(&str),
+) -> Result<(HidTransport, DevInfo)> {
+    let api = HidApi::new()?;
+    let mut t = HidTransport::open(&api, vid, pid)?;
+
+    match read_app_devinfo(&mut t) {
+        Ok(info) if info.mode == 1 => {
+            progress("设备已在 BOOT 模式");
+            let devinfo = read_devinfo(&mut t)?;
+            Ok((t, devinfo))
+        }
+        Ok(_) => {
+            let frame = protocol::build_app_frame(app::ENTER_BOOT, &[0x01]);
+            t.send(&frame)?;
+            progress("已发送进入 BOOT 命令，等待 900ms...");
+            drop(t);
+            std::thread::sleep(Duration::from_millis(900));
+            wait_reenumerate(vid, pid, Duration::from_secs(5))?;
+            let api2 = HidApi::new()?;
+            let mut t2 = HidTransport::open(&api2, vid, pid)?;
+            wait_boot_ready(&mut t2, progress)?;
+            let devinfo = read_devinfo(&mut t2)?;
+            Ok((t2, devinfo))
+        }
+        Err(e) => {
+            progress(&format!("App 探测失败（{}），回退 Boot 协议", e));
+            let devinfo = read_devinfo(&mut t)?;
+            if devinfo.run_flag >= 0xB0 {
+                progress("设备已在 boot 模式（run_flag>=0xB0）");
+                Ok((t, devinfo))
+            } else {
+                Err(anyhow!(
+                    "Boot 协议探测失败：run_flag={:#04X}（需 >=0xB0）",
+                    devinfo.run_flag
+                ))
+            }
+        }
+    }
+}
+
+/// 完整升级：确保 Boot → 校验 DevType → 逐块发送 → 跳 APP → 等待重连 → 回读版本
+pub fn upgrade(
+    vid: u16,
+    pid: u16,
+    atk: &AtkFile,
+    progress: &dyn Fn(&str),
+) -> Result<AppDevInfo> {
+    let header = atk.first_header();
+    progress("准备进入 Bootloader...");
+    let (mut t, devinfo) = ensure_boot(vid, pid, progress)?;
+    progress(&format!(
+        "Boot 就绪：DevType={:#06X} 硬件=V{}.{} 固件=V{}.{}",
+        devinfo.dev_type,
+        devinfo.hw_version / 10,
+        devinfo.hw_version % 10,
+        devinfo.fw_version / 10,
+        devinfo.fw_version % 10
+    ));
+    if devinfo.dev_type != header.dev_type {
+        return Err(anyhow!(
+            "DevType 不匹配：设备 {:#06X} ≠ 固件 {:#06X}",
+            devinfo.dev_type,
+            header.dev_type
+        ));
+    }
+
+    for (idx, block) in atk.blocks.iter().enumerate() {
+        let nchunks = block
+            .payload
+            .len()
+            .div_ceil(block.header.chunk.max(1) as usize);
+        progress(&format!(
+            "发送块 {}/{}：{} 字节，{} 包",
+            idx + 1,
+            atk.blocks.len(),
+            block.payload.len(),
+            nchunks
+        ));
+        send_block(&mut t, block, idx)?;
+    }
+
+    progress("跳转 APP...");
+    start_app(&mut t)?;
+    drop(t);
+
+    progress("等待设备重新枚举...");
+    wait_reenumerate(vid, pid, Duration::from_secs(5))?;
+    let api = HidApi::new()?;
+    let mut t2 = HidTransport::open(&api, vid, pid)?;
+    read_app_devinfo(&mut t2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atk::FirmwareHeader;
+
+    #[test]
+    fn test_check_status() {
+        assert!(check_status(0, "ok").is_ok());
+        assert!(check_status(4, "reject").is_err());
+    }
+
+    #[test]
+    fn test_fw_info_frame_uses_13_byte_header() {
+        let head = [
+            0x00u8, 0x12, 0x0a, 0x0b, 0xa0, 0x20, 0x0c, 0x7a, 0x00, 0x00, 0x1a, 0x07, 0x14,
+        ];
+        let h = FirmwareHeader::parse(&head).unwrap();
+        let frame = protocol::build_boot_frame(boot::SET_FW_INFO, 0, &h.raw);
+        assert_eq!(frame[0], 0xAF);
+        assert_eq!(frame[1], 0x11);
+        assert_eq!(frame[3], 13);
+        assert_eq!(frame.len(), 4 + 13 + 1);
+        let sum: u8 = frame[..frame.len() - 1]
+            .iter()
+            .fold(0u8, |a, &b| a.wrapping_add(b));
+        assert_eq!(frame[frame.len() - 1], sum.wrapping_neg());
+    }
+}

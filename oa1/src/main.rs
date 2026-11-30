@@ -1,14 +1,18 @@
+mod atk;
+mod download;
+mod firmware;
 mod protocol;
 mod snapshot;
 mod transport;
 
 use anyhow::{anyhow, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use hidapi::HidApi;
 use protocol::{app, boot};
+use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
-use transport::{HidTransport, SerialTransport, Transport};
+use std::time::Duration;
+use transport::{recv_matching, HidTransport, SerialTransport, Transport};
 
 /// OA1 CLI — 协议验证工具
 #[derive(Parser)]
@@ -29,35 +33,35 @@ fn parse_id(s: &str) -> std::result::Result<u16, String> {
     u16::from_str_radix(digits, radix).map_err(|_| format!("无效的设备 ID: '{}'", s))
 }
 
+/// 设备定位参数（VID/PID），各子命令复用
+#[derive(Args)]
+struct DevArgs {
+    /// HID VID（支持 0x36B7 或十进制 14007）
+    #[arg(long, value_parser = parse_id)]
+    vid: u16,
+    /// HID PID（支持 0xFFFF 或十进制 65535）
+    #[arg(long, value_parser = parse_id)]
+    pid: u16,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// 扫描 HID / 串口设备
     Scan,
     /// 读取设备信息（Boot 0x10 + App 0x03）
-    DevInfo {
-        /// HID VID（支持 0x36B7 或十进制 14007）
-        #[arg(long, value_parser = parse_id)]
-        vid: u16,
-        /// HID PID（支持 0xFFFF 或十进制 65535）
-        #[arg(long, value_parser = parse_id)]
-        pid: u16,
-    },
+    DevInfo(DevArgs),
     /// 读取实时阻值快照（App 0x02）
     Snapshot {
-        #[arg(long, value_parser = parse_id)]
-        vid: u16,
-        #[arg(long, value_parser = parse_id)]
-        pid: u16,
+        #[command(flatten)]
+        dev: DevArgs,
         /// 轮询次数（默认 1）
         #[arg(long, default_value = "1")]
         count: u32,
     },
     /// 原始调试：发送 hex 帧并打印完整收发字节
     Raw {
-        #[arg(long, value_parser = parse_id)]
-        vid: u16,
-        #[arg(long, value_parser = parse_id)]
-        pid: u16,
+        #[command(flatten)]
+        dev: DevArgs,
         /// 要发送的 hex 帧（如 AF0301014CFF）
         frame: String,
         /// 读取次数
@@ -67,15 +71,79 @@ enum Commands {
         #[arg(long, default_value = "0")]
         rid: u8,
     },
+    /// 固件更新（下载 / 全自动升级 / 分步调试）
+    Firmware {
+        #[command(subcommand)]
+        action: FirmwareCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum FirmwareCommands {
+    /// 仅在线下载固件到本地，不接触设备
+    Download {
+        /// 语言：cn / en / tw
+        #[arg(long, default_value = "cn")]
+        locale: String,
+        /// 输出文件路径
+        #[arg(long)]
+        out: PathBuf,
+        /// 跳过 TLS 证书校验（服务器为自签证书）
+        #[arg(long)]
+        insecure: bool,
+    },
+    /// 全自动升级：有 --file 用本地包，否则在线下载
+    Upgrade {
+        #[command(flatten)]
+        dev: DevArgs,
+        /// 本地固件包 .atk（指定则跳过在线下载）
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// 语言：cn / en / tw
+        #[arg(long, default_value = "cn")]
+        locale: String,
+        /// 跳过 TLS 证书校验
+        #[arg(long)]
+        insecure: bool,
+        /// 在线下载的固件另存路径
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// 分步：进入 Bootloader
+    EnterBoot(DevArgs),
+    /// 分步：发送固件块（不跳 APP）
+    SendFw {
+        #[command(flatten)]
+        dev: DevArgs,
+        /// 本地固件包 .atk
+        #[arg(long)]
+        file: PathBuf,
+        /// 只发指定块（1 起），0 = 全部
+        #[arg(long, default_value = "0")]
+        block: usize,
+    },
+    /// 分步：跳转 APP
+    StartApp(DevArgs),
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Scan => cmd_scan(),
-        Commands::DevInfo { vid, pid } => cmd_devinfo(vid, pid),
-        Commands::Snapshot { vid, pid, count } => cmd_snapshot(vid, pid, count),
-        Commands::Raw { vid, pid, frame, reads, rid } => cmd_raw(vid, pid, &frame, reads, rid),
+        Commands::DevInfo(dev) => cmd_devinfo(dev.vid, dev.pid),
+        Commands::Snapshot { dev, count } => cmd_snapshot(dev.vid, dev.pid, count),
+        Commands::Raw { dev, frame, reads, rid } => cmd_raw(dev.vid, dev.pid, &frame, reads, rid),
+        Commands::Firmware { action } => match action {
+            FirmwareCommands::Download { locale, out, insecure } => {
+                cmd_fw_download(&locale, &out, insecure)
+            }
+            FirmwareCommands::Upgrade { dev, file, locale, insecure, out } => {
+                cmd_fw_upgrade(&dev, file.as_deref(), &locale, insecure, out.as_deref())
+            }
+            FirmwareCommands::EnterBoot(dev) => cmd_fw_enter_boot(&dev),
+            FirmwareCommands::SendFw { dev, file, block } => cmd_fw_send_fw(&dev, &file, block),
+            FirmwareCommands::StartApp(dev) => cmd_fw_start_app(&dev),
+        },
     }
 }
 
@@ -105,31 +173,6 @@ fn cmd_raw(vid: u16, pid: u16, hex: &str, reads: u32, rid: u8) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// 循环读取，直到收到指定 cmd 的响应帧（设备会持续周期上报其它帧）
-fn recv_matching<T: Transport>(t: &mut T, expected_cmd: u8, timeout: Duration) -> Result<Vec<u8>> {
-    let deadline = Instant::now() + timeout;
-    let mut last = Vec::new();
-    while Instant::now() < deadline {
-        match t.recv(Duration::from_millis(100)) {
-            Ok(resp) => {
-                // 原始帧：DF cmd len data chk FF
-                if resp.len() >= 2 && (resp[0] == 0xDF || resp[0] == 0xAF) {
-                    if resp[1] == expected_cmd {
-                        return Ok(resp);
-                    }
-                }
-                last = resp;
-            }
-            Err(_) => {}
-        }
-    }
-    Err(anyhow!(
-        "超时未收到 cmd={:#04X} 响应（最后收到 {} 字节）",
-        expected_cmd,
-        last.len()
-    ))
 }
 
 fn cmd_scan() -> Result<()> {
@@ -210,8 +253,8 @@ fn cmd_snapshot(vid: u16, pid: u16, count: u32) -> Result<()> {
             Ok(resp) => match protocol::parse_app_response(&resp) {
                 Some((cmd, data)) if cmd == app::COLLECT_REPORT => {
                     if let Some(r) = snapshot::CollectReport::parse(data) {
-                        let left = snapshot::CollectReport::display_mohm(r.left_mohm);
-                        let right = snapshot::CollectReport::display_mohm(r.right_mohm);
+                        let vbus = snapshot::CollectReport::display_mohm(r.vbus_mohm);
+                        let gbus = snapshot::CollectReport::display_mohm(r.gbus_mohm);
                         let total = r
                             .total_mohm()
                             .map(|v| format!("{:04}", v))
@@ -224,8 +267,8 @@ fn cmd_snapshot(vid: u16, pid: u16, count: u32) -> Result<()> {
                             .collect::<Vec<_>>()
                             .join(" ");
                         println!(
-                            "[{}] 类型={:?} 左={} mΩ 右={} mΩ 总={} mΩ | pair={:#04X} | {}",
-                            i, r.cable_type, left, right, total, r.pair_state, line_str
+                            "[{}] 类型={:?} VBUS={} mΩ GBUS={} mΩ 总={} mΩ | pair={:#04X} | {}",
+                            i, r.cable_type, vbus, gbus, total, r.pair_state, line_str
                         );
                     } else {
                         println!("[{}] 采集报告解析失败：data 长度不足", i);
@@ -240,5 +283,121 @@ fn cmd_snapshot(vid: u16, pid: u16, count: u32) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+// ==================== 固件更新 ====================
+
+fn cmd_fw_download(locale: &str, out: &Path, insecure: bool) -> Result<()> {
+    println!("获取 manifest（locale={}）...", locale);
+    let (manifest, server) = download::fetch_manifest(locale, insecure)?;
+    println!("manifest 来自 {}：最新版本 {}", server, manifest.latest_version);
+    for r in &manifest.releases {
+        println!("  {}（{}）", r.version, r.date);
+        for c in &r.changes {
+            println!("    - {}", c);
+        }
+    }
+    println!("下载固件 {} ...", manifest.latest_firmware_path);
+    let (bytes, srv) = download::fetch_firmware(&manifest, locale, insecure)?;
+    std::fs::write(out, &bytes)?;
+    println!("已保存 {} 字节到 {}（来自 {}）", bytes.len(), out.display(), srv);
+    Ok(())
+}
+
+fn cmd_fw_upgrade(
+    dev: &DevArgs,
+    file: Option<&Path>,
+    locale: &str,
+    insecure: bool,
+    out: Option<&Path>,
+) -> Result<()> {
+    let bytes = if let Some(path) = file {
+        println!("读取本地固件：{}", path.display());
+        std::fs::read(path)?
+    } else {
+        println!("在线下载固件（locale={}）...", locale);
+        let (manifest, _server) = download::fetch_manifest(locale, insecure)?;
+        println!("最新版本 {}", manifest.latest_version);
+        let (b, srv) = download::fetch_firmware(&manifest, locale, insecure)?;
+        println!("下载完成 {} 字节（来自 {}）", b.len(), srv);
+        if let Some(o) = out {
+            std::fs::write(o, &b)?;
+            println!("已另存到 {}", o.display());
+        }
+        b
+    };
+    let atk = atk::AtkFile::parse(&bytes)?;
+    let h = atk.first_header();
+    println!(
+        "固件：DevType={:#06X} 硬件=V{}.{} 固件=V{}.{} 块数={}",
+        h.dev_type,
+        h.hw_ver / 10,
+        h.hw_ver % 10,
+        h.fw_ver / 10,
+        h.fw_ver % 10,
+        atk.blocks.len()
+    );
+
+    let info = firmware::upgrade(dev.vid, dev.pid, &atk, &|msg| println!("  {}", msg))?;
+    let ok = info.fw_version == h.fw_ver;
+    println!(
+        "升级后固件版本 V{}.{}{}",
+        info.fw_version / 10,
+        info.fw_version % 10,
+        if ok { "（与目标一致）" } else { "（与目标不一致！）" }
+    );
+    Ok(())
+}
+
+fn cmd_fw_enter_boot(dev: &DevArgs) -> Result<()> {
+    let (_t, info) = firmware::ensure_boot(dev.vid, dev.pid, &|msg| println!("{}", msg))?;
+    println!(
+        "已进入 Boot：DevType={:#06X} 硬件=V{}.{} 固件=V{}.{} APP块={} BOOT块={}",
+        info.dev_type,
+        info.hw_version / 10,
+        info.hw_version % 10,
+        info.fw_version / 10,
+        info.fw_version % 10,
+        info.app_blocks,
+        info.boot_blocks
+    );
+    println!("设备停在 Boot 模式，可用 firmware start-app 恢复");
+    Ok(())
+}
+
+fn cmd_fw_send_fw(dev: &DevArgs, file: &Path, block: usize) -> Result<()> {
+    let bytes = std::fs::read(file)?;
+    let atk = atk::AtkFile::parse(&bytes)?;
+    let (mut t, info) = firmware::ensure_boot(dev.vid, dev.pid, &|msg| println!("{}", msg))?;
+    println!("Boot 就绪 DevType={:#06X}", info.dev_type);
+    if block == 0 {
+        for (idx, b) in atk.blocks.iter().enumerate() {
+            println!("发送块 {}/{}", idx + 1, atk.blocks.len());
+            firmware::send_block(&mut t, b, idx)?;
+        }
+    } else {
+        let idx = block - 1;
+        let b = atk
+            .blocks
+            .get(idx)
+            .ok_or_else(|| anyhow!("块索引越界：{}（共 {} 块）", block, atk.blocks.len()))?;
+        println!("发送块 {}（仅此块）", block);
+        firmware::send_block(&mut t, b, idx)?;
+    }
+    println!("发送完成（未跳 APP；可用 start-app 跳转）");
+    Ok(())
+}
+
+fn cmd_fw_start_app(dev: &DevArgs) -> Result<()> {
+    {
+        let api = HidApi::new()?;
+        let mut t = HidTransport::open(&api, dev.vid, dev.pid)?;
+        firmware::start_app(&mut t)?;
+    }
+    println!("已发送跳转 APP");
+    if firmware::wait_reenumerate(dev.vid, dev.pid, Duration::from_secs(5)).is_ok() {
+        println!("设备已重新枚举");
+    }
     Ok(())
 }

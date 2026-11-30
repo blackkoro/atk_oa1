@@ -23,10 +23,10 @@ pub struct CollectReport {
     pub cable_type: CableType,
     /// byte2 = connectState 连接状态位掩码，bit0~5 对应 DP/DM/CC1/CC2/SBU1/SBU2
     pub connect_state: u8,
-    /// 左通道阻值，mΩ
-    pub left_mohm: u16,
-    /// 右通道阻值，mΩ
-    pub right_mohm: u16,
+    /// VBUS 线阻（u16 LE @3，快照 +16），mΩ
+    pub vbus_mohm: u16,
+    /// GBUS 线阻（u16 LE @5，快照 +18），mΩ
+    pub gbus_mohm: u16,
 }
 
 impl CollectReport {
@@ -43,14 +43,15 @@ impl CollectReport {
             other => CableType::Unknown(other),
         };
         let connect_state = data[2];
-        let left_mohm = u16::from_le_bytes([data[3], data[4]]);
-        let right_mohm = u16::from_le_bytes([data[5], data[6]]);
+        // data[3..4] = VBUS 线阻，data[5..6] = GBUS 线阻（见 CreateApp/DescribeSnapshot）
+        let vbus_mohm = u16::from_le_bytes([data[3], data[4]]);
+        let gbus_mohm = u16::from_le_bytes([data[5], data[6]]);
         Some(Self {
             pair_state,
             cable_type,
             connect_state,
-            left_mohm,
-            right_mohm,
+            vbus_mohm,
+            gbus_mohm,
         })
     }
 
@@ -63,12 +64,12 @@ impl CollectReport {
         out
     }
 
-    /// 总阻值（任一通道超量程则返回 None）
+    /// 总阻值 = VBUS + GBUS（任一超量程则返回 None）
     pub fn total_mohm(&self) -> Option<u32> {
-        if self.left_mohm == OVER_RANGE || self.right_mohm == OVER_RANGE {
+        if self.vbus_mohm == OVER_RANGE || self.gbus_mohm == OVER_RANGE {
             return None;
         }
-        Some(self.left_mohm as u32 + self.right_mohm as u32)
+        Some(self.vbus_mohm as u32 + self.gbus_mohm as u32)
     }
 
     /// 阻值显示：超量程显示 "0L"，否则 4 位数字
@@ -150,12 +151,12 @@ mod tests {
 
     #[test]
     fn test_collect_report() {
-        // data[1]=1 → CC；左=0x0010=16，右=0x0020=32（小端）
+        // data[1]=1 → CC；VBUS=0x0010=16，GBUS=0x0020=32（小端）
         let data = [0x01, 0x01, 0x03, 0x10, 0x00, 0x20, 0x00];
         let r = CollectReport::parse(&data).unwrap();
         assert_eq!(r.cable_type, CableType::Cc);
-        assert_eq!(r.left_mohm, 16);
-        assert_eq!(r.right_mohm, 32);
+        assert_eq!(r.vbus_mohm, 16);
+        assert_eq!(r.gbus_mohm, 32);
         assert_eq!(r.total_mohm(), Some(48));
     }
 
@@ -166,7 +167,7 @@ mod tests {
         let r = CollectReport::parse(&data).unwrap();
         assert_eq!(r.cable_type, CableType::Ac);
         assert_eq!(r.total_mohm(), None);
-        assert_eq!(CollectReport::display_mohm(r.left_mohm), "0L");
+        assert_eq!(CollectReport::display_mohm(r.vbus_mohm), "0L");
         assert_eq!(CollectReport::display_mohm(16), "0016");
     }
 

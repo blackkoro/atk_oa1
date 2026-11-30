@@ -4,7 +4,7 @@ use anyhow::{anyhow, Result};
 use hidapi::{HidApi, HidDevice};
 use serialport::SerialPort;
 use std::io::{Read, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// HID 报告长度：1 字节 Report ID + 64 字节数据
 pub const HID_REPORT_LEN: usize = 65;
@@ -16,6 +16,32 @@ pub trait Transport {
     fn send(&mut self, frame: &[u8]) -> Result<()>;
     fn recv(&mut self, timeout: Duration) -> Result<Vec<u8>>;
     fn name(&self) -> &str;
+}
+
+/// 循环读取，直到收到指定 cmd 的响应帧（设备会持续周期上报其它帧）
+pub fn recv_matching<T: Transport>(
+    t: &mut T,
+    expected_cmd: u8,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    let mut last = Vec::new();
+    while Instant::now() < deadline {
+        match t.recv(Duration::from_millis(100)) {
+            Ok(resp) => {
+                if resp.len() >= 2 && (resp[0] == 0xDF || resp[0] == 0xAF) && resp[1] == expected_cmd {
+                    return Ok(resp);
+                }
+                last = resp;
+            }
+            Err(_) => {}
+        }
+    }
+    Err(anyhow!(
+        "超时未收到 cmd={:#04X} 响应（最后收到 {} 字节）",
+        expected_cmd,
+        last.len()
+    ))
 }
 
 // ---------------- HID ----------------
