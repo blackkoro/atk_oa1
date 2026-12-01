@@ -79,15 +79,26 @@ pub fn read_devinfo<T: Transport>(t: &mut T) -> Result<DevInfo> {
 
 /// 发送一个固件块：0x11 头 → 0x12 开始 → 循环 0x13 分包 → 0x14 结束
 pub fn send_block<T: Transport>(t: &mut T, block: &Block, block_index: usize) -> Result<()> {
+    send_block_with_progress(t, block, block_index, &|sent, total| {
+        if sent == 1 || (sent - 1) % 100 == 0 {
+            eprintln!("    进度 {}/{} 包", sent - 1, total);
+        }
+    })
+}
+
+/// 发送一个固件块并回调分包进度 `(已发送包数, 总包数)`
+pub fn send_block_with_progress<T: Transport>(
+    t: &mut T,
+    block: &Block,
+    block_index: usize,
+    on_chunk: &dyn Fn(usize, usize),
+) -> Result<()> {
     check_status(boot_cmd(t, boot::SET_FW_INFO, 0, &block.header.raw)?, "SetFwInfo(0x11)")?;
     check_status(boot_cmd(t, boot::SET_START_SEND_FW, 0, &[])?, "SetStartSendFW(0x12)")?;
 
     let chunks = block.chunks();
     let total = chunks.len();
     for (i, chunk) in chunks.iter().enumerate() {
-        if i % 100 == 0 {
-            eprintln!("    进度 {}/{} 包", i, total);
-        }
         let seq = i as u8;
         let mut retry = 0u32;
         loop {
@@ -113,6 +124,7 @@ pub fn send_block<T: Transport>(t: &mut T, block: &Block, block_index: usize) ->
                 ));
             }
         }
+        on_chunk(i + 1, total);
     }
 
     check_status(boot_cmd(t, boot::SET_SEND_DATA_END, 0, &[])?, "SetSendDataEnd(0x14)")?;
@@ -207,8 +219,20 @@ pub fn upgrade(
     atk: &AtkFile,
     progress: &dyn Fn(&str),
 ) -> Result<AppDevInfo> {
+    upgrade_with_progress(vid, pid, atk, progress, &|_| {})
+}
+
+/// 完整升级（带 `0.0..=1.0` 浮点进度回调）
+pub fn upgrade_with_progress(
+    vid: u16,
+    pid: u16,
+    atk: &AtkFile,
+    progress: &dyn Fn(&str),
+    on_progress: &dyn Fn(f32),
+) -> Result<AppDevInfo> {
     let header = atk.first_header();
     progress("准备进入 Bootloader...");
+    on_progress(0.10);
     let (mut t, devinfo) = ensure_boot(vid, pid, progress)?;
     progress(&format!(
         "Boot 就绪：DevType={:#06X} 硬件=V{}.{} 固件=V{}.{}",
@@ -225,6 +249,15 @@ pub fn upgrade(
             header.dev_type
         ));
     }
+    on_progress(0.15);
+
+    let total_chunks: usize = atk
+        .blocks
+        .iter()
+        .map(|b| b.payload.len().div_ceil(b.header.chunk.max(1) as usize))
+        .sum::<usize>()
+        .max(1);
+    let mut sent_before = 0usize;
 
     for (idx, block) in atk.blocks.iter().enumerate() {
         let nchunks = block
@@ -238,10 +271,17 @@ pub fn upgrade(
             block.payload.len(),
             nchunks
         ));
-        send_block(&mut t, block, idx)?;
+        send_block_with_progress(&mut t, block, idx, &|sent, _block_total| {
+            if sent % 10 == 0 || sent == nchunks {
+                let frac = (sent_before + sent) as f32 / total_chunks as f32;
+                on_progress(0.15 + 0.75 * frac);
+            }
+        })?;
+        sent_before += nchunks;
     }
 
     progress("跳转 APP...");
+    on_progress(0.95);
     start_app(&mut t)?;
     drop(t);
 
@@ -249,7 +289,9 @@ pub fn upgrade(
     wait_reenumerate(vid, pid, Duration::from_secs(5))?;
     let api = HidApi::new()?;
     let mut t2 = HidTransport::open(&api, vid, pid)?;
-    read_app_devinfo(&mut t2)
+    let info = read_app_devinfo(&mut t2)?;
+    on_progress(1.0);
+    Ok(info)
 }
 
 #[cfg(test)]
