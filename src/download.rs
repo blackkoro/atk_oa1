@@ -21,7 +21,6 @@ const API_KEY: &str = "atk_file_update_key";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)] // 协议完整字段，部分暂未使用
 pub struct TokenResponse {
     pub access_token: String,
     #[serde(default)]
@@ -34,7 +33,6 @@ pub struct TokenResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)] // summary 等字段用于完整解析
 pub struct Release {
     pub version: String,
     #[serde(default)]

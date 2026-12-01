@@ -8,8 +8,7 @@ pub const HEADER_RX: u8 = 0xDF;
 /// App 帧尾
 pub const APP_TAIL: u8 = 0xFF;
 
-/// Boot 命令码（完整协议定义，部分命令供后续固件升级/校准功能使用）
-#[allow(dead_code)]
+/// Boot 命令码（完整协议定义）
 pub mod boot {
     pub const GET_DEV_INFO: u8 = 0x10;
     pub const SET_FW_INFO: u8 = 0x11;
@@ -19,8 +18,7 @@ pub mod boot {
     pub const SET_START_APP: u8 = 0x15;
 }
 
-/// App 命令码（完整协议定义，校准/进 Boot 等命令供后续功能使用）
-#[allow(dead_code)]
+/// App 命令码（完整协议定义）
 pub mod app {
     pub const COLLECT_REPORT: u8 = 0x02;
     pub const GET_APP_DEV_INFO: u8 = 0x03;

@@ -2,6 +2,7 @@
 //! CLI（src/main.rs）与 GUI（src/bin/gui.rs）共享
 
 pub mod atk;
+pub mod device;
 pub mod download;
 pub mod firmware;
 pub mod protocol;

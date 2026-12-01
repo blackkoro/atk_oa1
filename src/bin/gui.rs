@@ -2,13 +2,12 @@
 
 use eframe::egui;
 use egui::{Color32, RichText};
-use hidapi::HidApi;
 use oa1::atk;
+use oa1::device::{Device, DeviceEntry};
 use oa1::download::{self, Manifest};
 use oa1::firmware;
-use oa1::protocol::{self, app};
+use oa1::protocol::app;
 use oa1::snapshot::{self, CableType, CollectReport};
-use oa1::transport::{recv_matching, HidTransport, Transport};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -65,13 +64,6 @@ enum Tab {
     Calibration,
 }
 
-#[derive(Clone)]
-struct DeviceItem {
-    vid: u16,
-    pid: u16,
-    label: String,
-}
-
 enum UiToWorker {
     Scan,
     Connect { vid: u16, pid: u16 },
@@ -93,7 +85,7 @@ enum UiToWorker {
 }
 
 enum WorkerToUi {
-    Devices(Vec<DeviceItem>),
+    Devices(Vec<DeviceEntry>),
     Connected { ok: bool, msg: String },
     DevInfo { fw_ver: u8, hw_ver: u8, mode: u8 },
     Snapshot(CollectReport),
@@ -106,7 +98,7 @@ enum WorkerToUi {
 
 struct GuiApp {
     tab: Tab,
-    devices: Vec<DeviceItem>,
+    devices: Vec<DeviceEntry>,
     selected: usize,
     connected: bool,
     busy: bool,
@@ -159,7 +151,7 @@ impl GuiApp {
         let ctx = cc.egui_ctx.clone();
         thread::spawn(move || worker_loop(rx_worker, tx_worker, ctx));
 
-        let devices = scan_devices();
+        let devices = Device::scan();
         let _ = tx_ui.send(UiToWorker::FetchManifest {
             locale: "cn".into(),
         });
@@ -782,16 +774,12 @@ impl eframe::App for GuiApp {
 }
 
 fn worker_loop(rx: Receiver<UiToWorker>, tx: Sender<WorkerToUi>, ctx: egui::Context) {
-    let mut transport: Option<HidTransport> = None;
-    let mut connected_id: Option<(u16, u16)> = None;
-    let mut mode: Option<u8> = None;
+    let mut device: Option<Device> = None;
     let mut last_poll = Instant::now();
-
     let notify = || ctx.request_repaint();
 
     loop {
-        // 有连接且在 APP 模式时，周期性读取实时快照
-        let timeout = if transport.is_some() {
+        let timeout = if device.is_some() {
             Duration::from_millis(50)
         } else {
             Duration::from_millis(200)
@@ -800,37 +788,21 @@ fn worker_loop(rx: Receiver<UiToWorker>, tx: Sender<WorkerToUi>, ctx: egui::Cont
         match rx.recv_timeout(timeout) {
             Ok(cmd) => match cmd {
                 UiToWorker::Scan => {
-                    let list = scan_devices();
-                    let _ = tx.send(WorkerToUi::Devices(list));
+                    let _ = tx.send(WorkerToUi::Devices(Device::scan()));
                     notify();
                 }
                 UiToWorker::Connect { vid, pid } => {
-                    transport = None;
-                    connected_id = None;
-                    mode = None;
-                    match HidApi::new()
-                        .map_err(anyhow::Error::from)
-                        .and_then(|api| HidTransport::open(&api, vid, pid))
-                    {
-                        Ok(mut t) => {
-                            let name = t.name().to_string();
-                            if let Ok(info) = firmware::read_app_devinfo(&mut t) {
-                                mode = Some(info.mode);
-                                let _ = tx.send(WorkerToUi::DevInfo {
-                                    fw_ver: info.fw_version,
-                                    hw_ver: info.hw_version,
-                                    mode: info.mode,
-                                });
-                            } else if let Ok(info) = firmware::read_devinfo(&mut t) {
-                                mode = Some(1);
-                                let _ = tx.send(WorkerToUi::DevInfo {
-                                    fw_ver: info.fw_version,
-                                    hw_ver: info.hw_version,
-                                    mode: 1,
-                                });
-                            }
-                            transport = Some(t);
-                            connected_id = Some((vid, pid));
+                    device = None;
+                    match Device::open(vid, pid) {
+                        Ok(d) => {
+                            let info = *d.info();
+                            let name = d.name().to_string();
+                            device = Some(d);
+                            let _ = tx.send(WorkerToUi::DevInfo {
+                                fw_ver: info.fw_ver,
+                                hw_ver: info.hw_ver,
+                                mode: info.mode,
+                            });
                             let _ = tx.send(WorkerToUi::Connected {
                                 ok: true,
                                 msg: format!("已连接: {}", name),
@@ -846,9 +818,7 @@ fn worker_loop(rx: Receiver<UiToWorker>, tx: Sender<WorkerToUi>, ctx: egui::Cont
                     notify();
                 }
                 UiToWorker::Disconnect => {
-                    transport = None;
-                    connected_id = None;
-                    mode = None;
+                    device = None;
                     let _ = tx.send(WorkerToUi::Connected {
                         ok: false,
                         msg: "已断开连接".into(),
@@ -873,9 +843,9 @@ fn worker_loop(rx: Receiver<UiToWorker>, tx: Sender<WorkerToUi>, ctx: egui::Cont
                     fw_path,
                     locale,
                 } => {
-                    let was_connected = connected_id;
-                    // 释放已有句柄，避免与升级流程竞争 HID 设备
-                    transport = None;
+                    let prev_dev = device.take();
+                    let was_connected = prev_dev.as_ref().map(|d| (d.vid(), d.pid()));
+                    drop(prev_dev);
 
                     let res = (|| -> anyhow::Result<String> {
                         let (v, p) = vid.ok_or_else(|| anyhow::anyhow!("未选择设备"))?;
@@ -887,7 +857,7 @@ fn worker_loop(rx: Receiver<UiToWorker>, tx: Sender<WorkerToUi>, ctx: egui::Cont
                             notify();
                             let (m, _) = download::fetch_manifest(&locale, true)?;
                             let _ = tx.send(WorkerToUi::ManifestLoaded(m.clone()));
-                            let _ = tx.send(WorkerToUi::UpgradeProgress(0.15));
+                            let _ = tx.send(WorkerToUi::UpgradeProgress(0.10));
                             let _ = tx.send(WorkerToUi::Log(format!(
                                 "正在下载固件 {}...",
                                 m.latest_version
@@ -902,9 +872,6 @@ fn worker_loop(rx: Receiver<UiToWorker>, tx: Sender<WorkerToUi>, ctx: egui::Cont
                         };
 
                         let atk_file = atk::AtkFile::parse(&bytes)?;
-                        let _ = tx.send(WorkerToUi::UpgradeProgress(0.25));
-                        notify();
-
                         let info = firmware::upgrade_with_progress(
                             v,
                             p,
@@ -921,7 +888,7 @@ fn worker_loop(rx: Receiver<UiToWorker>, tx: Sender<WorkerToUi>, ctx: egui::Cont
                         let _ = tx.send(WorkerToUi::DevInfo {
                             fw_ver: info.fw_version,
                             hw_ver: info.hw_version,
-                            mode: 0,
+                            mode: info.mode,
                         });
                         Ok(format!(
                             "升级完成！当前固件版本: V{}.{}",
@@ -942,43 +909,23 @@ fn worker_loop(rx: Receiver<UiToWorker>, tx: Sender<WorkerToUi>, ctx: egui::Cont
                         }
                     }
 
-                    // 如果升级前处于连接状态，尝试重连
                     if let Some((v, p)) = was_connected {
-                        if let Ok(api) = HidApi::new() {
-                            if let Ok(t) = HidTransport::open(&api, v, p) {
-                                transport = Some(t);
-                                mode = Some(0);
-                            }
+                        if let Ok(d) = Device::open(v, p) {
+                            device = Some(d);
                         }
                     }
                     notify();
                 }
                 UiToWorker::Calibrate { cmd, vbus, gbus } => {
-                    if let Some(t) = transport.as_mut() {
+                    if let Some(d) = device.as_mut() {
                         let ch = if cmd == app::CALIB_CC { "CC" } else { "AC" };
-                        let mut data = Vec::with_capacity(5);
-                        data.push(0u8); // 用户校准
-                        data.extend_from_slice(&vbus.to_le_bytes());
-                        data.extend_from_slice(&gbus.to_le_bytes());
-                        let frame = protocol::build_app_frame(cmd, &data);
-                        let res = t
-                            .send(&frame)
-                            .and_then(|_| recv_matching(t, cmd, Duration::from_millis(2000)));
-                        match res {
-                            Ok(resp) => match protocol::parse_app_response(&resp) {
-                                Some((c, _)) if c == cmd => {
-                                    let _ = tx.send(WorkerToUi::Log(format!(
-                                        "{} 校准成功：VBUS={} mΩ, GBUS={} mΩ",
-                                        ch, vbus, gbus
-                                    )));
-                                }
-                                _ => {
-                                    let _ = tx.send(WorkerToUi::Log(format!(
-                                        "{} 校准响应异常",
-                                        ch
-                                    )));
-                                }
-                            },
+                        match d.calibrate(cmd, vbus, gbus, false) {
+                            Ok(()) => {
+                                let _ = tx.send(WorkerToUi::Log(format!(
+                                    "{} 校准成功：VBUS={} mΩ, GBUS={} mΩ",
+                                    ch, vbus, gbus
+                                )));
+                            }
                             Err(e) => {
                                 let _ = tx.send(WorkerToUi::Log(format!("{} 校准失败: {}", ch, e)));
                             }
@@ -987,20 +934,11 @@ fn worker_loop(rx: Receiver<UiToWorker>, tx: Sender<WorkerToUi>, ctx: egui::Cont
                     }
                 }
                 UiToWorker::RestoreFactory => {
-                    if let Some(t) = transport.as_mut() {
-                        let frame = protocol::build_app_frame(app::RESTORE_FACTORY, &[0x01]);
-                        let res = t.send(&frame).and_then(|_| {
-                            recv_matching(t, app::RESTORE_FACTORY, Duration::from_millis(2000))
-                        });
-                        match res {
-                            Ok(resp) => match protocol::parse_app_response(&resp) {
-                                Some((c, _)) if c == app::RESTORE_FACTORY => {
-                                    let _ = tx.send(WorkerToUi::Log("已恢复出厂校准".into()));
-                                }
-                                _ => {
-                                    let _ = tx.send(WorkerToUi::Log("恢复出厂响应异常".into()));
-                                }
-                            },
+                    if let Some(d) = device.as_mut() {
+                        match d.restore_factory() {
+                            Ok(()) => {
+                                let _ = tx.send(WorkerToUi::Log("已恢复出厂校准".into()));
+                            }
                             Err(e) => {
                                 let _ = tx.send(WorkerToUi::Log(format!("恢复出厂失败: {}", e)));
                             }
@@ -1013,31 +951,19 @@ fn worker_loop(rx: Receiver<UiToWorker>, tx: Sender<WorkerToUi>, ctx: egui::Cont
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
-        if let Some(t) = transport.as_mut() {
-            if mode == Some(0) && last_poll.elapsed() >= Duration::from_millis(200) {
+        if let Some(d) = device.as_mut() {
+            if d.is_app_mode() && last_poll.elapsed() >= Duration::from_millis(200) {
                 last_poll = Instant::now();
-                let frame = protocol::build_app_frame(app::COLLECT_REPORT, &[]);
-                match t
-                    .send(&frame)
-                    .and_then(|_| recv_matching(t, app::COLLECT_REPORT, Duration::from_millis(400)))
-                {
-                    Ok(resp) => {
-                        if let Some((cmd, data)) = protocol::parse_app_response(&resp) {
-                            if cmd == app::COLLECT_REPORT {
-                                if let Some(report) = CollectReport::parse(data) {
-                                    let _ = tx.send(WorkerToUi::Snapshot(report));
-                                    notify();
-                                }
-                            }
-                        }
+                match d.poll_snapshot() {
+                    Ok(Some(report)) => {
+                        let _ = tx.send(WorkerToUi::Snapshot(report));
+                        notify();
                     }
+                    Ok(None) => {}
                     Err(e) => {
                         let msg = e.to_string();
-                        // 若设备断开或句柄失效，自动退出连接态
                         if msg.contains("HID") || msg.contains("设备") {
-                            transport = None;
-                            connected_id = None;
-                            mode = None;
+                            device = None;
                             let _ = tx.send(WorkerToUi::Connected {
                                 ok: false,
                                 msg: format!("设备连接中断: {}", msg),
@@ -1089,28 +1015,6 @@ fn setup_fonts(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
-}
-
-fn scan_devices() -> Vec<DeviceItem> {
-    match HidApi::new() {
-        Ok(api) => HidTransport::list(&api)
-            .into_iter()
-            .filter_map(|(vid, pid, product, _serial)| {
-                let p = product.as_str();
-                if p.contains("ATK") || p.contains("OA1") || vid == 0x36B7 {
-                    let name = if p.is_empty() { "ATK-OA1" } else { p };
-                    Some(DeviceItem {
-                        vid,
-                        pid,
-                        label: format!("{} ({:04X}:{:04X})", name, vid, pid),
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect(),
-        Err(_) => Vec::new(),
-    }
 }
 
 fn fmt_ver(v: Option<u8>) -> String {

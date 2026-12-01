@@ -74,7 +74,6 @@ impl HidTransport {
     }
 
     /// 按名称/序列号匹配打开（复刻原程序行为，备用发现方式）
-    #[allow(dead_code)]
     pub fn open_by_match(api: &HidApi, keyword: &str) -> Result<Self> {
         for info in api.device_list() {
             let product = info.product_string().unwrap_or("");
@@ -135,7 +134,6 @@ impl SerialTransport {
     }
 
     /// 打开串口通道（备用通道，当前设备走 HID）
-    #[allow(dead_code)]
     pub fn open(path: &str) -> Result<Self> {
         let port = serialport::new(path, 115200)
             .timeout(Duration::from_secs(1))
