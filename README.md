@@ -105,4 +105,3 @@ git push origin v0.1.0
 
 - [通信协议逆向文档](docs/OA1-通信协议逆向文档.md)
 - [固件升级逻辑](docs/OA1-固件升级逻辑.md)
-- [验证方法](docs/OA1-验证方法.md)
