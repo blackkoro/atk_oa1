@@ -94,7 +94,6 @@ checksum = (0 - (帧头 + 命令 + 长度 + 所有数据字节)) & 0xFF
 | `0x14` | 0 | SetSendDataEnd — 固件数据结束 | 空 |
 | `0x15` | 0 | SetStartAPP — 跳转到 APP | `A0` |
 
-> 早期误记 0x11 data 为空；实际 `SendCMDWaitResult` 第 4 参数 `data` 由 `WriteFirmInfo` 生成的 13 字节数组充当。
 > 完整升级逻辑见《OA1-固件升级逻辑.md》。
 
 ### 5.2 App 命令（`SendAppCMD` / `SendAppCMDWaitResult` / `WaitAppCMDResult`）
@@ -255,8 +254,6 @@ https://app.openeee.com
 | 英文 | `2026/atk_oa1/upgrade_en.json` |
 | 繁中 | `2026/atk_oa1/upgrade_tw.json` |
 
-> 注意：早期版本误读为 `2026/atk_oa1_upgrade_cn.json`（少了 `atk_oa1/` 目录层），导致 404。真实路径来自原始 Mach-O 文件偏移 `0x27bbde5` 处的 UTF-16LE 字符串。
-
 manifest 为 UTF-8 JSON，反序列化到 `RemoteFirmwareManifest`（含 `RemoteFirmwareRelease` 列表），经 `NormalizeManifest`（`0x1006f6b0`）规范化。JSON 字段（实际下载内容，字段名为小写驼峰）：
 
 ```json
@@ -331,7 +328,7 @@ Header:
   - 解码 payload：`{"sub":"file-download","file":"2026/atk_oa1_upgrade_cn.json","max_dl":3,"exp":<10分钟后>,"iss":"atk-file-server",...}`
   - 说明服务端 `maxDownloads` 强制为 3（与请求体的 MaxDownloads 无关，进一步印证它是被复用的字段）
 - 下载接口确认为**路径拼接**：`GET /api/files/download/{encoded_relative_path}`（不是 query 参数），token 与文件强绑定（换路径返回 403 "下载令牌与当前请求文件不匹配"）
-- 早期因误读 manifest 路径（少一层 `atk_oa1/` 目录）导致 404；修正为正确路径后 **manifest 与固件包均下载成功**（详见 11.2）
+- manifest 与固件包均下载成功（详见 11.2）
 - `app.openedv.com` / `app.openeee.com` 域名解析到保留地址 `198.18.3.61/62`，本机无法连接；但两个 IP 服务器（121.41.25.222、112.124.58.16）工作正常
 - 固件包 V1.1 下载成功（31KB），头部符合 6.4 节的固件块结构
 

@@ -64,8 +64,6 @@ Header: Authorization: Bearer <accessToken>
   ]
 }
 ```
-> 早期误读为 `2026/atk_oa1_upgrade_cn.json`（少一层 `atk_oa1/` 目录）导致 404。
-> 真实路径来自 Mach-O 偏移 `0x27bbde5` 的 UTF-16LE 字符串。
 
 ---
 
@@ -127,9 +125,6 @@ GetAppDevInfo (App cmd 0x03, data=[0x01]) 探测当前模式
      实际策略: 成功推进, 否则重试最多 3 次(共 4 次尝试); seq 用 u8 累加自然回绕; 0x11/0x12/0x14 失败均不重试直接失败
 4. SetSendDataEnd (Boot cmd 0x14, seq=0, data=空)
 ```
-
-> **重要修正**：早期以为 Boot cmd 0x11/0x12/0x14 的 data 为空；实际 `SetFwInfo` 通过
-> `WriteFirmInfo`（`0x1006fd9a0`）把 13 字节头作为 data 发送（`SendCMDWaitResult` 的 X3 参数）。
 
 ### 4.3 跳转 APP
 ```
