@@ -776,7 +776,15 @@ impl eframe::App for GuiApp {
 
 fn worker_loop(rx: Receiver<UiToWorker>, tx: Sender<WorkerToUi>, ctx: egui::Context) {
     let mut device: Option<Device> = None;
-    let mut last_poll = Instant::now();
+    let mut next_poll = Instant::now();
+    let mut poll_failures: u32 = 0;
+    let mut reported_info: Option<(u8, u8, u8)> = None;
+    // 设备枚举后约 2 秒内必须收到 0x03，否则固件会自行断开 USB。
+    // 官方在连续 4 次断开轮询后调用 RefreshDevicesAsync 自动重连；
+    // 这里用更快的 500ms 扫描，确保能在窗口内完成打开 + 0x03。
+    let mut auto_connect = true;
+    let mut next_scan = Instant::now();
+    let mut last_auto_error: Option<String> = None;
     let notify = || ctx.request_repaint();
 
     loop {
@@ -789,16 +797,23 @@ fn worker_loop(rx: Receiver<UiToWorker>, tx: Sender<WorkerToUi>, ctx: egui::Cont
         match rx.recv_timeout(timeout) {
             Ok(cmd) => match cmd {
                 UiToWorker::Scan => {
+                    auto_connect = true;
+                    next_scan = Instant::now();
                     let _ = tx.send(WorkerToUi::Devices(Device::scan()));
                     notify();
                 }
                 UiToWorker::Connect { vid, pid } => {
+                    auto_connect = true;
                     device = None;
                     match Device::open(vid, pid) {
                         Ok(d) => {
                             let info = *d.info();
                             let name = d.name().to_string();
                             device = Some(d);
+                            reported_info = Some((info.fw_ver, info.hw_ver, info.mode));
+                            poll_failures = 0;
+                            // 与官方一致：连接成功后立即查询一次快照，随后每 500ms 轮询
+                            next_poll = Instant::now();
                             let _ = tx.send(WorkerToUi::DevInfo {
                                 fw_ver: info.fw_ver,
                                 hw_ver: info.hw_ver,
@@ -820,6 +835,9 @@ fn worker_loop(rx: Receiver<UiToWorker>, tx: Sender<WorkerToUi>, ctx: egui::Cont
                 }
                 UiToWorker::Disconnect => {
                     device = None;
+                    auto_connect = false;
+                    poll_failures = 0;
+                    reported_info = None;
                     let _ = tx.send(WorkerToUi::Connected {
                         ok: false,
                         msg: "已断开连接".into(),
@@ -833,10 +851,16 @@ fn worker_loop(rx: Receiver<UiToWorker>, tx: Sender<WorkerToUi>, ctx: egui::Cont
                     }
                 }
                 UiToWorker::FetchManifest { locale } => {
-                    if let Ok((m, _)) = download::fetch_manifest(&locale, true) {
-                        let _ = tx.send(WorkerToUi::ManifestLoaded(m));
-                        notify();
-                    }
+                    // 网络请求放到独立线程，避免阻塞唯一的 worker 线程
+                    //（否则设备枚举后的 2 秒 0x03 窗口会被网络超时拖过去）
+                    let tx = tx.clone();
+                    let ctx = ctx.clone();
+                    thread::spawn(move || {
+                        if let Ok((m, _)) = download::fetch_manifest(&locale, true) {
+                            let _ = tx.send(WorkerToUi::ManifestLoaded(m));
+                            ctx.request_repaint();
+                        }
+                    });
                 }
                 UiToWorker::Upgrade {
                     vid,
@@ -912,6 +936,10 @@ fn worker_loop(rx: Receiver<UiToWorker>, tx: Sender<WorkerToUi>, ctx: egui::Cont
 
                     if let Some((v, p)) = was_connected {
                         if let Ok(d) = Device::open(v, p) {
+                            let info = *d.info();
+                            reported_info = Some((info.fw_ver, info.hw_ver, info.mode));
+                            poll_failures = 0;
+                            next_poll = Instant::now();
                             device = Some(d);
                         }
                     }
@@ -952,23 +980,99 @@ fn worker_loop(rx: Receiver<UiToWorker>, tx: Sender<WorkerToUi>, ctx: egui::Cont
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
+        // 官方轮询：每 500ms 一次；无论 APP/BOOT 模式都发送 0x03 查询，
+        // BOOT 模式下 poll_snapshot 返回 Ok(None)，不产生采集快照。
+        let mut mark_disconnected = false;
         if let Some(d) = device.as_mut() {
-            if d.is_app_mode() && last_poll.elapsed() >= Duration::from_millis(200) {
-                last_poll = Instant::now();
-                match d.poll_snapshot() {
+            if Instant::now() >= next_poll {
+                next_poll = Instant::now() + Duration::from_millis(500);
+                let result = d.poll_snapshot();
+                let info = *d.info();
+                let alive = d.is_connected();
+
+                match result {
                     Ok(Some(report)) => {
+                        poll_failures = 0;
                         let _ = tx.send(WorkerToUi::Snapshot(report));
                         notify();
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        // 正常：BOOT 模式或本周期设备尚未上报 0x02
+                        poll_failures = 0;
+                    }
+                    Err(e) => {
+                        poll_failures += 1;
+                        let _ = tx.send(WorkerToUi::Log(format!(
+                            "轮询失败({}/4): {}",
+                            poll_failures, e
+                        )));
+                        notify();
+                    }
+                }
+
+                // 模式/版本变化时同步给 UI（例如设备进入 BOOT）
+                let current_info = (info.fw_ver, info.hw_ver, info.mode);
+                if reported_info != Some(current_info) {
+                    reported_info = Some(current_info);
+                    let _ = tx.send(WorkerToUi::DevInfo {
+                        fw_ver: info.fw_ver,
+                        hw_ver: info.hw_ver,
+                        mode: info.mode,
+                    });
+                    notify();
+                }
+
+                // 与官方一致：连续 4 次异常 / 底层通道失效才判定断连
+                if !alive || poll_failures >= 4 {
+                    mark_disconnected = true;
+                }
+            }
+        }
+        if mark_disconnected {
+            device = None;
+            poll_failures = 0;
+            reported_info = None;
+            let _ = tx.send(WorkerToUi::Connected {
+                ok: false,
+                msg: "设备连接中断".into(),
+            });
+            notify();
+        }
+
+        // 未连接时持续扫描并自动重连（官方 RefreshDevicesAsync 的等价实现）。
+        // 设备枚举后只有约 2 秒窗口，必须在窗口内打开并发出 0x03。
+        if device.is_none() && auto_connect && Instant::now() >= next_scan {
+            next_scan = Instant::now() + Duration::from_millis(500);
+            let entries = Device::scan();
+            if entries.is_empty() {
+                last_auto_error = None;
+            } else {
+                let _ = tx.send(WorkerToUi::Devices(entries.clone()));
+                match Device::open(entries[0].vid, entries[0].pid) {
+                    Ok(d) => {
+                        let info = *d.info();
+                        let name = d.name().to_string();
+                        device = Some(d);
+                        reported_info = Some((info.fw_ver, info.hw_ver, info.mode));
+                        poll_failures = 0;
+                        next_poll = Instant::now();
+                        last_auto_error = None;
+                        let _ = tx.send(WorkerToUi::DevInfo {
+                            fw_ver: info.fw_ver,
+                            hw_ver: info.hw_ver,
+                            mode: info.mode,
+                        });
+                        let _ = tx.send(WorkerToUi::Connected {
+                            ok: true,
+                            msg: format!("已自动连接: {}", name),
+                        });
+                        notify();
+                    }
                     Err(e) => {
                         let msg = e.to_string();
-                        if msg.contains("HID") || msg.contains("设备") {
-                            device = None;
-                            let _ = tx.send(WorkerToUi::Connected {
-                                ok: false,
-                                msg: format!("设备连接中断: {}", msg),
-                            });
+                        if last_auto_error.as_deref() != Some(msg.as_str()) {
+                            last_auto_error = Some(msg.clone());
+                            let _ = tx.send(WorkerToUi::Log(format!("自动连接失败: {}", msg)));
                             notify();
                         }
                     }

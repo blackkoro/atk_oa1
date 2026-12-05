@@ -1,4 +1,5 @@
 use oa1::atk;
+use oa1::device::Device;
 use oa1::download;
 use oa1::firmware;
 use oa1::protocol::{self, app, boot};
@@ -10,7 +11,7 @@ use clap::{Args, Parser, Subcommand};
 use hidapi::HidApi;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// OA1 CLI — 协议验证工具
 #[derive(Parser)]
@@ -46,9 +47,9 @@ struct DevArgs {
 enum Commands {
     /// 扫描 HID / 串口设备
     Scan,
-    /// 读取设备信息（Boot 0x10 + App 0x03）
+    /// 读取设备信息（App 0x03；APP 模式不再发送 Boot 0x10）
     DevInfo(DevArgs),
-    /// 读取实时阻值快照（App 0x02）
+    /// 轮询实时阻值快照（发 0x03，被动接收设备上报的 0x02）
     Snapshot {
         #[command(flatten)]
         dev: DevArgs,
@@ -242,90 +243,128 @@ fn cmd_devinfo(vid: u16, pid: u16) -> Result<()> {
     let mut t = HidTransport::open(&api, vid, pid)?;
     println!("设备：{}", t.name());
 
-    // App 设备信息（cmd 0x03, data=[0x01]）
+    // App 设备信息（cmd 0x03, data=[0x01]），超时 1000ms（官方 SendAppCMDWaitResult）
     let frame = protocol::build_app_frame(app::GET_APP_DEV_INFO, &[0x01]);
     t.send(&frame)?;
-    match recv_matching(&mut t, app::GET_APP_DEV_INFO, Duration::from_millis(1500)) {
+    let app_info = match recv_matching(&mut t, app::GET_APP_DEV_INFO, Duration::from_millis(1000)) {
         Ok(resp) => match protocol::parse_app_response(&resp) {
             Some((cmd, data)) if cmd == app::GET_APP_DEV_INFO => {
-                if let Some(info) = snapshot::AppDevInfo::parse(data) {
+                let info = snapshot::AppDevInfo::parse(data);
+                if let Some(info) = &info {
                     println!(
                         "App 设备信息：模式={} 硬件版本=V{}.{} 固件版本=V{}.{}",
                         if info.mode == 0 { "APP" } else { "BOOT" },
                         info.hw_version / 10, info.hw_version % 10,
                         info.fw_version / 10, info.fw_version % 10
                     );
+                } else {
+                    println!("App 设备信息：数据长度不足 raw={}", hex::encode(data));
                 }
+                info
             }
-            _ => println!("App 设备信息：解析失败 raw={}", hex::encode(&resp)),
+            _ => {
+                println!("App 设备信息：解析失败 raw={}", hex::encode(&resp));
+                None
+            }
         },
-        Err(e) => println!("App 设备信息：{}", e),
-    }
+        Err(e) => {
+            println!("App 设备信息：{}", e);
+            None
+        }
+    };
 
-    // Boot 设备信息（cmd 0x10）
-    let frame = protocol::build_boot_frame(boot::GET_DEV_INFO, 0, &[]);
-    t.send(&frame)?;
-    match recv_matching(&mut t, boot::GET_DEV_INFO, Duration::from_millis(1500)) {
-        Ok(resp) => match protocol::parse_boot_response(&resp) {
-            Some((cmd, _, data)) if cmd == boot::GET_DEV_INFO => {
-                if let Some(info) = snapshot::DevInfo::parse(data) {
-                    println!(
-                        "Boot 设备信息：DevType={:#06X} 硬件=V{}.{} 固件=V{}.{} APP块={} BOOT块={} Run={:#04X} SN={}",
-                        info.dev_type,
-                        info.hw_version / 10, info.hw_version % 10,
-                        info.fw_version / 10, info.fw_version % 10,
-                        info.app_blocks, info.boot_blocks, info.run_flag,
-                        info.serial_string()
-                    );
+    // 官方仅在 App 0x03 失败或设备处于 BOOT 模式时才走 Boot 通道；
+    // APP 模式下发送 Boot 0x10 设备不会响应。
+    if app_info.as_ref().map(|i| i.mode != 0).unwrap_or(true) {
+        let frame = protocol::build_boot_frame(boot::GET_DEV_INFO, 0, &[]);
+        t.send(&frame)?;
+        match recv_matching(&mut t, boot::GET_DEV_INFO, Duration::from_millis(1500)) {
+            Ok(resp) => match protocol::parse_boot_response(&resp) {
+                Some((cmd, _, data)) if cmd == boot::GET_DEV_INFO => {
+                    if let Some(info) = snapshot::DevInfo::parse(data) {
+                        println!(
+                            "Boot 设备信息：DevType={:#06X} 硬件=V{}.{} 固件=V{}.{} APP块={} BOOT块={} Run={:#04X} SN={}",
+                            info.dev_type,
+                            info.hw_version / 10, info.hw_version % 10,
+                            info.fw_version / 10, info.fw_version % 10,
+                            info.app_blocks, info.boot_blocks, info.run_flag,
+                            info.serial_string()
+                        );
+                    }
                 }
-            }
-            _ => println!("Boot 设备信息：解析失败 raw={}", hex::encode(&resp)),
-        },
-        Err(e) => println!("Boot 设备信息：{}", e),
+                _ => println!("Boot 设备信息：解析失败 raw={}", hex::encode(&resp)),
+            },
+            Err(e) => println!("Boot 设备信息：{}", e),
+        }
+    } else {
+        println!("（APP 模式，按官方流程跳过 Boot 0x10）");
     }
 
     Ok(())
 }
 
+/// 等待设备出现并打开：OA1 在 USB 枚举后约 2 秒内没有收到 0x03 就会自行断开，
+/// 因此 CLI 需要在设备出现的窗口内立即打开并开始轮询。
+fn open_device_wait(vid: u16, pid: u16, timeout: Duration) -> Result<Device> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match Device::open(vid, pid) {
+            Ok(d) => return Ok(d),
+            Err(e) => {
+                if Instant::now() >= deadline {
+                    return Err(e.context(
+                        "未找到设备（设备枚举后约 2 秒内需打开并发送 0x03，请插上设备后立即运行）",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
 fn cmd_snapshot(vid: u16, pid: u16, count: u32) -> Result<()> {
-    let api = HidApi::new()?;
-    let mut t = HidTransport::open(&api, vid, pid)?;
-    println!("设备：{}，读取 {} 次快照", t.name(), count);
+    println!("等待 OA1 设备出现（枚举后约 2 秒窗口）...");
+    let mut dev = open_device_wait(vid, pid, Duration::from_secs(10))?;
+    println!(
+        "设备：{}，每 500ms 轮询一次，共 {} 次（0x03 查询 + 被动等待 0x02 上报）",
+        dev.name(),
+        count
+    );
 
     for i in 1..=count {
-        let frame = protocol::build_app_frame(app::COLLECT_REPORT, &[]);
-        t.send(&frame)?;
-        match recv_matching(&mut t, app::COLLECT_REPORT, Duration::from_millis(1500)) {
-            Ok(resp) => match protocol::parse_app_response(&resp) {
-                Some((cmd, data)) if cmd == app::COLLECT_REPORT => {
-                    if let Some(r) = snapshot::CollectReport::parse(data) {
-                        let vbus = snapshot::CollectReport::display_mohm(r.vbus_mohm);
-                        let gbus = snapshot::CollectReport::display_mohm(r.gbus_mohm);
-                        let total = r
-                            .total_mohm()
-                            .map(|v| format!("{:04}", v))
-                            .unwrap_or_else(|| "0L".to_string());
-                        let states = r.line_states();
-                        let line_str: String = snapshot::LINE_NAMES
-                            .iter()
-                            .zip(states.iter())
-                            .map(|(n, s)| format!("{}:{}", n, if *s { "通" } else { "断" }))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        println!(
-                            "[{}] 类型={:?} VBUS={} mΩ GBUS={} mΩ 总={} mΩ | pair={:#04X} | {}",
-                            i, r.cable_type, vbus, gbus, total, r.pair_state, line_str
-                        );
-                    } else {
-                        println!("[{}] 采集报告解析失败：data 长度不足", i);
-                    }
+        match dev.poll_snapshot() {
+            Ok(Some(r)) => {
+                let vbus = snapshot::CollectReport::display_mohm(r.vbus_mohm);
+                let gbus = snapshot::CollectReport::display_mohm(r.gbus_mohm);
+                let total = r
+                    .total_mohm()
+                    .map(|v| format!("{:04}", v))
+                    .unwrap_or_else(|| "0L".to_string());
+                let states = r.line_states();
+                let line_str: String = snapshot::LINE_NAMES
+                    .iter()
+                    .zip(states.iter())
+                    .map(|(n, s)| format!("{}:{}", n, if *s { "通" } else { "断" }))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                println!(
+                    "[{}] 类型={:?} VBUS={} mΩ GBUS={} mΩ 总={} mΩ | pair={:#04X} | {}",
+                    i, r.cable_type, vbus, gbus, total, r.pair_state, line_str
+                );
+            }
+            Ok(None) => {
+                println!("[{}] 本周期无采集上报（设备可能处于 BOOT 模式）", i);
+            }
+            Err(e) => {
+                println!("[{}] {}", i, e);
+                if !dev.is_connected() {
+                    println!("设备已断开，停止轮询");
+                    break;
                 }
-                _ => println!("[{}] 解析失败 raw={}", i, hex::encode(&resp)),
-            },
-            Err(e) => println!("[{}] {}", i, e),
+            }
         }
         if i < count {
-            thread::sleep(Duration::from_millis(200));
+            thread::sleep(Duration::from_millis(500));
         }
     }
 
