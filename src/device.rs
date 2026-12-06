@@ -9,6 +9,9 @@ use anyhow::{anyhow, Result};
 use hidapi::HidApi;
 use std::time::Duration;
 
+/// 连接时的单次探测超时（官方 GetAppDevInfo / GetDevInfo 均为单次约 1s）
+const CONNECT_PROBE_TIMEOUT: Duration = Duration::from_millis(1000);
+
 /// 扫描到的 HID 设备条目
 #[derive(Debug, Clone)]
 pub struct DeviceEntry {
@@ -61,24 +64,24 @@ impl Device {
     pub fn open(vid: u16, pid: u16) -> Result<Self> {
         let api = HidApi::new()?;
         let mut transport = HidTransport::open(&api, vid, pid)?;
-        let info = if let Ok(app_info) = firmware::read_app_devinfo(&mut transport) {
+        let info = if let Ok(app_info) =
+            firmware::read_app_devinfo_timeout(&mut transport, CONNECT_PROBE_TIMEOUT)
+        {
             DeviceInfo {
                 fw_ver: app_info.fw_version,
                 hw_ver: app_info.hw_version,
                 mode: app_info.mode,
             }
-        } else if let Ok(boot_info) = firmware::read_devinfo(&mut transport) {
+        } else if let Ok(boot_info) =
+            firmware::read_devinfo_once(&mut transport, CONNECT_PROBE_TIMEOUT)
+        {
             DeviceInfo {
                 fw_ver: boot_info.fw_version,
                 hw_ver: boot_info.hw_version,
                 mode: 1,
             }
         } else {
-            DeviceInfo {
-                fw_ver: 0,
-                hw_ver: 0,
-                mode: 0,
-            }
+            return Err(anyhow!("无法读取设备信息（App 0x03 / Boot 0x10 均无响应）"));
         };
         Ok(Self {
             transport,

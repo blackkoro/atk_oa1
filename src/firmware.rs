@@ -35,14 +35,18 @@ fn boot_cmd<T: Transport>(t: &mut T, cmd: u8, seq: u8, data: &[u8]) -> Result<u8
         .ok_or_else(|| anyhow!("cmd={:#04X} 响应缺少 status 字节", cmd))
 }
 
-/// 读 App 设备信息（App cmd 0x03）
+/// 读 App 设备信息（App cmd 0x03），指定超时
 /// 循环读取，跳过设备混发的 Boot 帧/其它帧，只取合法 App 帧
-pub fn read_app_devinfo<T: Transport>(t: &mut T) -> Result<AppDevInfo> {
+pub fn read_app_devinfo_timeout<T: Transport>(
+    t: &mut T,
+    timeout: Duration,
+) -> Result<AppDevInfo> {
     let frame = protocol::build_app_frame(app::GET_APP_DEV_INFO, &[0x01]);
     t.send(&frame)?;
-    let deadline = Instant::now() + RESP_TIMEOUT * 2;
+    let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let Ok(resp) = t.recv(Duration::from_millis(100)) {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if let Ok(resp) = t.recv(remain.min(Duration::from_millis(100))) {
             if let Some((cmd, data)) = protocol::parse_app_response(&resp) {
                 if cmd == app::GET_APP_DEV_INFO {
                     if let Some(info) = AppDevInfo::parse(data) {
@@ -53,6 +57,24 @@ pub fn read_app_devinfo<T: Transport>(t: &mut T) -> Result<AppDevInfo> {
         }
     }
     Err(anyhow!("读取 App 设备信息超时或解析失败"))
+}
+
+/// 读 App 设备信息（默认 3s，兼容原有调用）
+pub fn read_app_devinfo<T: Transport>(t: &mut T) -> Result<AppDevInfo> {
+    read_app_devinfo_timeout(t, RESP_TIMEOUT * 2)
+}
+
+/// 单次读 Boot 设备信息（Boot cmd 0x10），对应官方 `GetDevInfo` 单次调用
+pub fn read_devinfo_once<T: Transport>(t: &mut T, timeout: Duration) -> Result<DevInfo> {
+    let frame = protocol::build_boot_frame(boot::GET_DEV_INFO, 0, &[]);
+    t.send(&frame)?;
+    let resp = recv_matching(t, boot::GET_DEV_INFO, timeout)?;
+    let (cmd, _seq, data) =
+        protocol::parse_boot_response(&resp).ok_or_else(|| anyhow!("Boot 设备信息响应解析失败"))?;
+    if cmd != boot::GET_DEV_INFO {
+        return Err(anyhow!("Boot 响应命令不匹配：{:#04X}", cmd));
+    }
+    DevInfo::parse(data).ok_or_else(|| anyhow!("Boot 设备信息数据不足"))
 }
 
 /// 读 Boot 设备信息（Boot cmd 0x10，21 字节），循环读到合法 Boot 帧为止，带发送重试
@@ -290,6 +312,21 @@ pub fn upgrade_with_progress(
     let api = HidApi::new()?;
     let mut t2 = HidTransport::open(&api, vid, pid)?;
     let info = read_app_devinfo(&mut t2)?;
+    if info.mode != 0 {
+        return Err(anyhow!(
+            "升级后设备仍处于 BOOT 模式（mode={}），跳转 APP 未生效",
+            info.mode
+        ));
+    }
+    if info.fw_version != header.fw_ver {
+        progress(&format!(
+            "警告：回读固件版本 V{}.{} 与固件包 V{}.{} 不一致",
+            info.fw_version / 10,
+            info.fw_version % 10,
+            header.fw_ver / 10,
+            header.fw_ver % 10
+        ));
+    }
     on_progress(1.0);
     Ok(info)
 }

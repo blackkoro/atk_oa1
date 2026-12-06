@@ -239,8 +239,7 @@ fn cmd_scan() -> Result<()> {
 }
 
 fn cmd_devinfo(vid: u16, pid: u16) -> Result<()> {
-    let api = HidApi::new()?;
-    let mut t = HidTransport::open(&api, vid, pid)?;
+    let mut t = open_hid_wait(vid, pid, Duration::from_secs(10))?;
     println!("设备：{}", t.name());
 
     // App 设备信息（cmd 0x03, data=[0x01]），超时 1000ms（官方 SendAppCMDWaitResult）
@@ -315,6 +314,23 @@ fn open_device_wait(vid: u16, pid: u16, timeout: Duration) -> Result<Device> {
                     return Err(e.context(
                         "未找到设备（设备枚举后约 2 秒内需打开并发送 0x03，请插上设备后立即运行）",
                     ));
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+/// 等待 HID 设备出现并打开（用于 dev-info / 校准等一次性命令）
+fn open_hid_wait(vid: u16, pid: u16, timeout: Duration) -> Result<HidTransport> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let api = HidApi::new()?;
+        match HidTransport::open(&api, vid, pid) {
+            Ok(t) => return Ok(t),
+            Err(e) => {
+                if Instant::now() >= deadline {
+                    return Err(e.context("未找到设备（请插上设备后重试）"));
                 }
                 thread::sleep(Duration::from_millis(200));
             }
@@ -476,8 +492,7 @@ fn cmd_fw_send_fw(dev: &DevArgs, file: &Path, block: usize) -> Result<()> {
 
 fn cmd_fw_start_app(dev: &DevArgs) -> Result<()> {
     {
-        let api = HidApi::new()?;
-        let mut t = HidTransport::open(&api, dev.vid, dev.pid)?;
+        let mut t = open_hid_wait(dev.vid, dev.pid, Duration::from_secs(10))?;
         firmware::start_app(&mut t)?;
     }
     println!("已发送跳转 APP");
@@ -494,10 +509,9 @@ fn cmd_calibration(dev: &DevArgs, cmd: u8, vbus: u16, gbus: u16, factory: bool) 
         return Err(anyhow!("校准值需在 0~1200 之间（vbus={} gbus={}）", vbus, gbus));
     }
     let mode: u8 = if factory { 1 } else { 0 };
-    let api = HidApi::new()?;
-    let mut t = HidTransport::open(&api, dev.vid, dev.pid)?;
+    let mut t = open_hid_wait(dev.vid, dev.pid, Duration::from_secs(10))?;
     // 前置：必须在 APP 模式（原程序 GetAppDevInfo 判定 mode==0）
-    let info = firmware::read_app_devinfo(&mut t)?;
+    let info = firmware::read_app_devinfo_timeout(&mut t, Duration::from_millis(1000))?;
     if info.mode != 0 {
         return Err(anyhow!(
             "设备不在 APP 模式（mode={}），无法校准；请先回到 APP",
@@ -530,9 +544,8 @@ fn cmd_calibration(dev: &DevArgs, cmd: u8, vbus: u16, gbus: u16, factory: bool) 
 }
 
 fn cmd_calibration_reset(dev: &DevArgs) -> Result<()> {
-    let api = HidApi::new()?;
-    let mut t = HidTransport::open(&api, dev.vid, dev.pid)?;
-    let info = firmware::read_app_devinfo(&mut t)?;
+    let mut t = open_hid_wait(dev.vid, dev.pid, Duration::from_secs(10))?;
+    let info = firmware::read_app_devinfo_timeout(&mut t, Duration::from_millis(1000))?;
     if info.mode != 0 {
         return Err(anyhow!(
             "设备不在 APP 模式（mode={}），无法重置；请先回到 APP",

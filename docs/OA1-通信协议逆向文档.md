@@ -173,6 +173,19 @@ GetAppDevInfo (App 0x03)
 ```
 实现：`QuerySnapshotLocked` `0x10072f1a0`，`StartPolling` `0x100729ed0`
 
+#### 7.1.1 USB 保活与自动重连（2026-12-05 实测）
+
+- 设备 USB 枚举后约 **2 秒内**若未收到 App `0x03`，固件会自行 detach USB。仅打开 HID 句柄、或只持续读取而不发 `0x03`，都无法保活。
+- 官方对策（`MainWindowViewModel.StartPolling`）：
+  - 轮询循环在应用启动时即运行，未连接时同样每 500ms tick；
+  - 连续 4 次（约 2s）未连接 → `StartPolling_b__1`（`0x100729f2c`）→ `RefreshDevicesAsync`（`0x10072b640`）；
+  - `RefreshDevicesAsync`：关闭旧设备 → 最多 3 次扫描（每次间隔 200ms，`0x100731c00`）→ 匹配设备 → 连接（最多 2 次，间隔 150ms，`0x100730080`）→ 立即 `RefreshSnapshotAsync`（发 `0x03`）。
+- 重写实现要求：
+  - 设备枚举后 **≤2s** 内完成 HID 打开并发送 `0x03 [01]`；
+  - 运行期间每 500ms 轮询一次 `0x03`；
+  - 未连接时持续自动扫描/重连，不能等待用户手动点击“连接”。
+- `0x02` 是设备主动上报，主机**不应**发送；主动发送 `0x02` 不是保活手段。
+
 ### 7.2 固件升级
 ```
 GetAppDevInfo
