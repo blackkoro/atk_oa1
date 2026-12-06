@@ -1,6 +1,6 @@
 [package]
 name = "oa1"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "正点原子 USB 线阻测量模块 OA1 — Windows 端 CLI 验证工具"
 
