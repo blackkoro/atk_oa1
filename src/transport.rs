@@ -5,6 +5,7 @@
 //!   避免 IN 端点不被排空导致设备侧异常/断联；
 //! - 写入通过命令通道交给同一线程执行（hidapi 的 `HidDevice` 不实现 `Sync`，不能跨线程共享）。
 
+use crate::protocol::checksum;
 use anyhow::{anyhow, Result};
 use hidapi::{HidApi, HidDevice};
 use serialport::SerialPort;
@@ -349,6 +350,63 @@ impl Transport for HidTransport {
 pub struct SerialTransport {
     port: Box<dyn SerialPort>,
     name: String,
+    /// 未凑成完整帧的残留字节（串口会按 UART 读取边界分包）
+    buffer: Vec<u8>,
+}
+
+/// 从串口缓冲区取出一个完整帧（App 或 Boot 帧）
+///
+/// 通过“长度 + 校验”同时尝试两种帧布局，避免上层不知道当前是 App 还是 Boot。
+fn take_serial_frame(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+    loop {
+        let start = match buf.iter().position(|&b| b == 0xAF || b == 0xDF) {
+            Some(i) => i,
+            None => {
+                // 没有任何帧头，全部是噪声，清掉避免缓冲区无限增长
+                buf.clear();
+                return None;
+            }
+        };
+        if start > 0 {
+            buf.drain(..start);
+            continue;
+        }
+        if buf.len() < 5 {
+            return None;
+        }
+
+        // App 帧：AF/DF cmd len data[len] chk FF
+        let app_len = buf[2] as usize;
+        let app_total = 5 + app_len;
+        if buf.len() >= app_total {
+            let chk = buf[3 + app_len];
+            let tail = buf[4 + app_len];
+            if tail == 0xFF && checksum(&buf[..3 + app_len]) == chk {
+                return Some(buf.drain(..app_total).collect());
+            }
+        }
+
+        // Boot 帧：AF/DF cmd sub len data[len] chk
+        let boot_len = buf[3] as usize;
+        let boot_total = 5 + boot_len;
+        if buf.len() >= boot_total {
+            let chk = buf[4 + boot_len];
+            if checksum(&buf[..4 + boot_len]) == chk {
+                return Some(buf.drain(..boot_total).collect());
+            }
+        }
+
+        // 两个候选都还不成立：若已收到足够长但仍无效，丢弃 1 字节重新同步
+        let max_needed = app_total.max(boot_total);
+        if buf.len() < max_needed {
+            if buf.len() > 1024 {
+                buf.drain(..1);
+                continue;
+            }
+            return None;
+        }
+        buf.drain(..1);
+    }
 }
 
 impl SerialTransport {
@@ -364,6 +422,7 @@ impl SerialTransport {
         Ok(Self {
             name: path.to_string(),
             port,
+            buffer: Vec::new(),
         })
     }
 }
@@ -375,17 +434,69 @@ impl Transport for SerialTransport {
         Ok(())
     }
 
-    fn recv(&mut self, _timeout: Duration) -> Result<Vec<u8>> {
-        // 串口读取长度由设备决定；先读满 64 字节缓冲
-        let mut buf = [0u8; 64];
-        let n = self.port.read(&mut buf)?;
-        if n == 0 {
-            return Err(anyhow!("串口读取超时"));
+    fn recv(&mut self, timeout: Duration) -> Result<Vec<u8>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(frame) = take_serial_frame(&mut self.buffer) {
+                return Ok(frame);
+            }
+            let remain = deadline.saturating_duration_since(Instant::now());
+            if remain.is_zero() {
+                return Err(anyhow!("串口读取超时"));
+            }
+            self.port
+                .set_timeout(remain.min(Duration::from_millis(100)))?;
+            let mut tmp = [0u8; 256];
+            match self.port.read(&mut tmp) {
+                Ok(0) => {}
+                Ok(n) => self.buffer.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) => return Err(e.into()),
+            }
         }
-        Ok(buf[..n].to_vec())
     }
 
     fn name(&self) -> &str {
         &self.name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::take_serial_frame;
+
+    #[test]
+    fn test_take_serial_frame_app_split_across_reads() {
+        // 文档实测采集帧：DF 02 07 01 02 03 60 00 72 00 40 FF
+        let frame = [
+            0xDF, 0x02, 0x07, 0x01, 0x02, 0x03, 0x60, 0x00, 0x72, 0x00, 0x40, 0xFF,
+        ];
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&frame[..5]);
+        assert!(take_serial_frame(&mut buf).is_none());
+        buf.extend_from_slice(&frame[5..]);
+        assert_eq!(take_serial_frame(&mut buf).unwrap(), frame);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn test_take_serial_frame_boot_split_across_reads() {
+        // Boot 响应：DF 10 00 02 12 34 C9
+        let frame = [0xDF, 0x10, 0x00, 0x02, 0x12, 0x34, 0xC9];
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&frame[..4]);
+        assert!(take_serial_frame(&mut buf).is_none());
+        buf.extend_from_slice(&frame[4..]);
+        assert_eq!(take_serial_frame(&mut buf).unwrap(), frame);
+    }
+
+    #[test]
+    fn test_take_serial_frame_drops_leading_noise() {
+        let frame = [0xDF, 0x10, 0x00, 0x02, 0x12, 0x34, 0xC9];
+        let mut buf = vec![0x00, 0x11, 0x22];
+        assert!(take_serial_frame(&mut buf).is_none());
+        assert!(buf.is_empty());
+        buf.extend_from_slice(&frame);
+        assert_eq!(take_serial_frame(&mut buf).unwrap(), frame);
     }
 }

@@ -92,7 +92,7 @@ enum FirmwareCommands {
         /// 输出文件路径
         #[arg(long)]
         out: PathBuf,
-        /// 跳过 TLS 证书校验（服务器为自签证书）
+        /// 跳过 TLS 证书校验（服务器为自签证书；不指定时证书失败会自动重试跳过）
         #[arg(long)]
         insecure: bool,
     },
@@ -106,7 +106,7 @@ enum FirmwareCommands {
         /// 语言：cn / en / tw
         #[arg(long, default_value = "cn")]
         locale: String,
-        /// 跳过 TLS 证书校验
+        /// 跳过 TLS 证书校验（不指定时证书失败会自动重试跳过）
         #[arg(long)]
         insecure: bool,
         /// 在线下载的固件另存路径
@@ -194,11 +194,34 @@ fn main() -> Result<()> {
     }
 }
 
+/// 解析 `raw --frame` 的 hex 字符串，非法输入返回错误而不是 panic
+fn parse_hex_frame(hex: &str) -> Result<Vec<u8>> {
+    let s = hex.trim();
+    if !s.is_ascii() {
+        return Err(anyhow!("hex 帧只能包含 ASCII 十六进制字符"));
+    }
+    if s.is_empty() {
+        return Err(anyhow!("hex 帧不能为空"));
+    }
+    if !s.len().is_multiple_of(2) {
+        return Err(anyhow!("hex 帧长度必须为偶数（当前 {}）", s.len()));
+    }
+    let mut bytes = Vec::with_capacity(s.len() / 2);
+    for i in (0..s.len()).step_by(2) {
+        let pair = &s[i..i + 2];
+        bytes.push(
+            u8::from_str_radix(pair, 16)
+                .map_err(|_| anyhow!("非法 hex 字节：'{}'", pair))?,
+        );
+    }
+    if bytes.len() > 64 {
+        return Err(anyhow!("帧过长：{} > 64 字节", bytes.len()));
+    }
+    Ok(bytes)
+}
+
 fn cmd_raw(vid: u16, pid: u16, hex: &str, reads: u32, rid: u8) -> Result<()> {
-    let bytes: Vec<u8> = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let bytes = parse_hex_frame(hex)?;
 
     let api = HidApi::new()?;
     let dev = api.open(vid, pid)?;
@@ -389,9 +412,41 @@ fn cmd_snapshot(vid: u16, pid: u16, count: u32) -> Result<()> {
 
 // ==================== 固件更新 ====================
 
+/// 在线固件服务器使用自签证书；未显式跳过校验时，证书失败后自动重试一次
+fn fetch_manifest_compat(
+    locale: &str,
+    insecure: bool,
+) -> Result<(download::Manifest, String)> {
+    match download::fetch_manifest(locale, insecure) {
+        Ok(v) => Ok(v),
+        Err(e) if !insecure => {
+            eprintln!("证书校验失败（{}），改为跳过校验重试...", e);
+            download::fetch_manifest(locale, true)
+                .map_err(|e2| anyhow!("跳过校验重试仍失败：{}（首次错误：{}）", e2, e))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn fetch_firmware_compat(
+    manifest: &download::Manifest,
+    locale: &str,
+    insecure: bool,
+) -> Result<(Vec<u8>, String)> {
+    match download::fetch_firmware(manifest, locale, insecure) {
+        Ok(v) => Ok(v),
+        Err(e) if !insecure => {
+            eprintln!("证书校验失败（{}），改为跳过校验重试...", e);
+            download::fetch_firmware(manifest, locale, true)
+                .map_err(|e2| anyhow!("跳过校验重试仍失败：{}（首次错误：{}）", e2, e))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn cmd_fw_download(locale: &str, out: &Path, insecure: bool) -> Result<()> {
     println!("获取 manifest（locale={}）...", locale);
-    let (manifest, server) = download::fetch_manifest(locale, insecure)?;
+    let (manifest, server) = fetch_manifest_compat(locale, insecure)?;
     println!("manifest 来自 {}：最新版本 {}", server, manifest.latest_version);
     for r in &manifest.releases {
         println!("  {}（{}）", r.version, r.date);
@@ -400,7 +455,7 @@ fn cmd_fw_download(locale: &str, out: &Path, insecure: bool) -> Result<()> {
         }
     }
     println!("下载固件 {} ...", manifest.latest_firmware_path);
-    let (bytes, srv) = download::fetch_firmware(&manifest, locale, insecure)?;
+    let (bytes, srv) = fetch_firmware_compat(&manifest, locale, insecure)?;
     std::fs::write(out, &bytes)?;
     println!("已保存 {} 字节到 {}（来自 {}）", bytes.len(), out.display(), srv);
     Ok(())
@@ -418,9 +473,9 @@ fn cmd_fw_upgrade(
         std::fs::read(path)?
     } else {
         println!("在线下载固件（locale={}）...", locale);
-        let (manifest, _server) = download::fetch_manifest(locale, insecure)?;
+        let (manifest, _server) = fetch_manifest_compat(locale, insecure)?;
         println!("最新版本 {}", manifest.latest_version);
-        let (b, srv) = download::fetch_firmware(&manifest, locale, insecure)?;
+        let (b, srv) = fetch_firmware_compat(&manifest, locale, insecure)?;
         println!("下载完成 {} 字节（来自 {}）", b.len(), srv);
         if let Some(o) = out {
             std::fs::write(o, &b)?;
@@ -496,8 +551,11 @@ fn cmd_fw_start_app(dev: &DevArgs) -> Result<()> {
         firmware::start_app(&mut t)?;
     }
     println!("已发送跳转 APP");
-    if firmware::wait_reenumerate(dev.vid, dev.pid, Duration::from_secs(5)).is_ok() {
-        println!("设备已重新枚举");
+    match firmware::wait_reenumerate(dev.vid, dev.pid, Duration::from_secs(5)) {
+        Ok(()) => println!("设备已重新枚举"),
+        Err(e) => {
+            return Err(e.context("已发送跳转 APP，但设备未在 5 秒内重新枚举"));
+        }
     }
     Ok(())
 }
@@ -561,5 +619,27 @@ fn cmd_calibration_reset(dev: &DevArgs) -> Result<()> {
             Ok(())
         }
         _ => Err(anyhow!("重置响应异常：{}", hex::encode(&resp))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_hex_frame;
+
+    #[test]
+    fn test_parse_hex_frame_ok() {
+        assert_eq!(
+            parse_hex_frame("AF0301014CFF").unwrap(),
+            vec![0xAF, 0x03, 0x01, 0x01, 0x4C, 0xFF]
+        );
+    }
+
+    #[test]
+    fn test_parse_hex_frame_invalid_input() {
+        assert!(parse_hex_frame("AF0").is_err()); // 奇数长度
+        assert!(parse_hex_frame("AFZZ").is_err()); // 非 hex
+        assert!(parse_hex_frame("").is_err()); // 空
+        assert!(parse_hex_frame(&"AB".repeat(65)).is_err()); // 超过 64 字节
+        assert!(parse_hex_frame("ＡＢ").is_err()); // 非 ASCII
     }
 }

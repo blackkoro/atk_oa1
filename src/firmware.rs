@@ -175,8 +175,10 @@ pub fn wait_reenumerate(vid: u16, pid: u16, timeout: Duration) -> Result<()> {
 /// 确保设备在 Boot 模式：若在 APP 则发 cmd 0x04 并等待重连，返回已连接的 transport 与 DevInfo。
 /// 返回的 HidTransport 为 owned，调用方可继续用其发送块。
 fn wait_boot_ready<T: Transport>(t: &mut T, progress: &dyn Fn(&str)) -> Result<()> {
-    for _ in 0..15 {
-        if let Ok(info) = read_app_devinfo(t) {
+    // 整体限时约 3s；每次探测用短超时，避免旧实现最坏拖到 ~45s
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Ok(info) = read_app_devinfo_timeout(t, Duration::from_millis(300)) {
             if info.mode == 1 {
                 progress("已确认 BOOT 模式");
                 return Ok(());
@@ -184,7 +186,7 @@ fn wait_boot_ready<T: Transport>(t: &mut T, progress: &dyn Fn(&str)) -> Result<(
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    Err(anyhow!("0x03 未确认 BOOT 模式（15 次后超时）"))
+    Err(anyhow!("0x03 未确认 BOOT 模式（3 秒超时）"))
 }
 
 /// 确保设备在 Boot 模式（严格复刻 UpdateFW__IntoBootloader）：
